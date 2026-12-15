@@ -33,6 +33,9 @@ let domState = { busy: false, text: '', inputText: '', loggedOut: false, hasComp
 let tabSeq = 100;
 const createdTabIds = [];
 const reloadedTabIds = [];
+const groupedTabIds = [];
+const groupUpdates = [];
+let groupSeq = 0;
 
 function fireTabEvent(tabId, changeInfo) {
   const tab = fakeTabs.find((t) => t.id === tabId);
@@ -101,8 +104,20 @@ const chromeMock = {
       Object.assign(tab, props);
       return Promise.resolve({ ...tab });
     },
+    group: (opts = {}) => {
+      const groupId = opts.groupId ?? ++groupSeq;
+      for (const id of opts.tabIds ?? []) groupedTabIds.push(id);
+      return Promise.resolve(groupId);
+    },
     onUpdated: { addListener: (fn) => listeners.tabsUpdated.push(fn) },
     onRemoved: { addListener: (fn) => listeners.tabsRemoved.push(fn) },
+  },
+  tabGroups: {
+    get: (id) => Promise.resolve({ id, title: '', color: 'grey', collapsed: false }),
+    update: (id, props) => {
+      groupUpdates.push({ id, ...props });
+      return Promise.resolve({ id, ...props });
+    },
   },
   windows: {
     update: () => Promise.resolve({}),
@@ -430,6 +445,13 @@ test('regression: creating a provider tab mid-send no longer kills the request',
   assert.ok(delivered, 'prompt should be delivered to the freshly created tab');
   await sleep(80); // allow the ack to mark the waiter delivered
 
+  // Newly created provider tabs must land in a collapsed group.
+  const createdGemini = createdTabIds[createdTabIds.length - 1];
+  assert.ok(await waitFor(() => groupedTabIds.includes(createdGemini)),
+    'new provider tab should join the Unifi GPT group');
+  assert.ok(groupUpdates.some((u) => u.collapsed === true),
+    'provider group should be collapsed');
+
   // The run must still be alive (no "tab reloaded" failure).
   let active = stored.get('activeRun');
   assert.equal(active.status, 'running', 'run must still be running after tab creation');
@@ -639,4 +661,96 @@ test('regression: unconfirmed send that actually went through resolves from the 
     return a && a.id === run.id && a.status === 'done';
   }, 12000), 'run should finish via send recovery');
   assert.equal(stored.get('activeRun').steps[0].output, 'Claude answered via DOM recovery');
+});
+
+test('background: streams live response text to the UI while a step waits', { timeout: 15000 }, async () => {
+  await import('../background.js');
+
+  // Fake UI port: record everything the worker pushes.
+  const received = [];
+  const fakePort = {
+    name: 'unifi-ui',
+    onMessage: { addListener() {} },
+    onDisconnect: { addListener() {} },
+    postMessage: (m) => received.push(m),
+  };
+  for (const fn of listeners.onConnect) fn(fakePort);
+
+  domState = { busy: false, text: '', inputText: '', loggedOut: false, hasComposer: true };
+  const res = await uiRequest({ t: 'send', provider: 'chatgpt', text: 'stream me live' });
+  const run = res.run;
+  assert.ok(await waitFor(() => sentToTabs.some(
+    (s) => s.message.action === 'SEND_MESSAGE' && s.message.workflowId === run.id,
+  )));
+
+  // Let the live-stream poll capture its baseline (empty response area),
+  // then start "typing" in the page.
+  await sleep(1500);
+  domState = { busy: true, text: 'Partial ans', inputText: '', loggedOut: false, hasComposer: true };
+  assert.ok(await waitFor(() => received.some(
+    (m) => m.t === 'chunk' && m.runId === run.id && m.text === 'Partial ans',
+  ), 5000), 'live DOM text should be broadcast to the UI mid-generation');
+
+  contentEvent({
+    action: 'RESPONSE_DONE',
+    provider: 'chatgpt',
+    requestId: sentToTabs.find(
+      (s) => s.message.action === 'SEND_MESSAGE' && s.message.workflowId === run.id,
+    ).message.requestId,
+    workflowId: run.id,
+    payload: 'Partial answer done',
+  });
+  assert.ok(await waitFor(() => {
+    const a = stored.get('activeRun');
+    return a && a.id === run.id && a.status === 'done';
+  }, 5000), 'run should finish');
+  assert.equal(stored.get('activeRun').steps[0].output, 'Partial answer done');
+});
+
+test('regression: an unconfirmed send the provider already accepted is never re-sent', { timeout: 20000 }, async () => {
+  await import('../background.js');
+  domState = { busy: false, text: '', inputText: '', loggedOut: false, hasComposer: true };
+
+  const res = await uiRequest({ t: 'send', provider: 'grok', text: 'duplicate guard prompt' });
+  const run = res.run;
+  assert.ok(await waitFor(() => sentToTabs.some(
+    (s) => s.message.action === 'SEND_MESSAGE' && s.message.workflowId === run.id,
+  )));
+  const sendMsg = sentToTabs.find(
+    (s) => s.message.action === 'SEND_MESSAGE' && s.message.workflowId === run.id,
+  ).message;
+  const sendsBefore = sentToTabs.filter((s) => s.message.action === 'SEND_MESSAGE').length;
+
+  // The composer still echoes the prompt, but the provider already rendered
+  // it as a user message → the send went through; retrying would make Grok
+  // answer the same prompt twice.
+  domState = {
+    busy: false, text: '', inputText: 'duplicate guard prompt',
+    lastUserMessage: 'duplicate guard prompt', loggedOut: false, hasComposer: true,
+  };
+  contentEvent({
+    action: 'RESPONSE_DONE',
+    provider: 'grok',
+    requestId: sendMsg.requestId,
+    workflowId: run.id,
+    payload: '[Error: error.send_unconfirmed]',
+  });
+
+  // Well past the draft-retry window (needs 2 sightings ≥3s apart).
+  await sleep(6000);
+  assert.equal(
+    sentToTabs.filter((s) => s.message.action === 'SEND_MESSAGE').length,
+    sendsBefore,
+    'the prompt must not be re-sent when the provider already accepted it',
+  );
+
+  domState = {
+    busy: false, text: 'Grok answered exactly once', inputText: '',
+    lastUserMessage: 'duplicate guard prompt', loggedOut: false, hasComposer: true,
+  };
+  assert.ok(await waitFor(() => {
+    const a = stored.get('activeRun');
+    return a && a.id === run.id && a.status === 'done';
+  }, 10000), 'run should finish with the single answer');
+  assert.equal(stored.get('activeRun').steps[0].output, 'Grok answered exactly once');
 });

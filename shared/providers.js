@@ -25,6 +25,7 @@ export const PROVIDERS = [
       input: ['#prompt-textarea', '.ProseMirror[contenteditable="true"][data-composer-markdown]'],
       response: ['[data-message-author-role="assistant"]', '[data-testid="assistant-message"]', '[data-testid^="conversation-turn-"]'],
       stop: ['button[data-testid="stop-button"]', '[data-testid="composer-stop-button"]', 'button[aria-label*="Stop" i]'],
+      userMessage: ["[data-message-author-role=\"user\"]", "[data-user-message-bubble] [data-search-result-target]"],
     },
   },
   {
@@ -39,6 +40,7 @@ export const PROVIDERS = [
       input: ['.ProseMirror[contenteditable="true"]', 'div[contenteditable="true"].ProseMirror'],
       response: ['[data-testid="assistant-message"] [data-transcript-engine-root]', '[data-testid="assistant-message"] [data-perf-reply-text]', '.font-claude-response', '.font-claude-message'],
       stop: ['button[aria-label="Stop response"]', 'button[aria-label*="Stop" i]'],
+      userMessage: ["[data-testid=\"user-message\"]"],
     },
   },
   {
@@ -53,6 +55,7 @@ export const PROVIDERS = [
       input: ['.ql-editor'],
       response: ['.model-response-text .markdown', '.model-response-text', 'model-response .markdown', 'model-response message-content', '.response-content .markdown'],
       stop: ['button[aria-label="Stop response"]', 'button[mattooltip="Stop response"]', 'button[aria-label*="Stop" i]'],
+      userMessage: ["user-query .query-text", "user-query .user-query-text", "user-query .query-content", "user-query .markdown", "user-query", "[data-test-id=\"user-query\"]"],
     },
   },
   {
@@ -67,6 +70,7 @@ export const PROVIDERS = [
       input: ['.tiptap', '.ProseMirror', 'textarea'],
       response: ['[data-testid="assistant-message"]', '.response-content-markdown', '.message-bubble.assistant'],
       stop: ['button[aria-label="Stop generating"]', 'button[aria-label*="Stop" i]'],
+      userMessage: ["[data-testid=\"user-message\"]"],
     },
   },
   {
@@ -81,6 +85,7 @@ export const PROVIDERS = [
       input: ['textarea.ds-scroll-area', 'textarea[class*="ds-"]', 'textarea'],
       response: ['[data-role="assistant"] .ds-markdown', '[class*="assistant"] .ds-markdown', '.ds-markdown'],
       stop: ['button[aria-label="Stop generating"]', 'button[aria-label*="stop" i]'],
+      userMessage: [".ds-user-message", "[class*=\"user-message\"]"],
     },
   },
   {
@@ -95,6 +100,7 @@ export const PROVIDERS = [
       input: ['.chat-input-editor', 'div[contenteditable="true"][role="textbox"]', 'textarea'],
       response: ['[data-role="assistant"]', '[class*="msg-content"]', '[class*="message-content"]'],
       stop: ['button[aria-label*="Stop" i]', 'div[role="button"][aria-label*="Stop" i]'],
+      userMessage: ["[data-role=\"user\"]", "[class*=\"user-message\"]"],
     },
   },
   {
@@ -109,6 +115,7 @@ export const PROVIDERS = [
       input: ['textarea[placeholder*="Qwen"]', 'textarea'],
       response: ['[data-testid="message-content"]', '[class*="message-content"]', '.markdown-body'],
       stop: ['button[aria-label*="Stop" i]', 'button[class*="stop" i]'],
+      userMessage: ["[data-testid=\"user-message\"]", "[class*=\"user-message\"]"],
     },
   },
   {
@@ -123,6 +130,7 @@ export const PROVIDERS = [
       input: ['textarea[placeholder*="Ask"]', 'textarea'],
       response: ['[data-testid="markdown"]', '.answer-content .prose', '.prose'],
       stop: ['button[aria-label*="Stop" i]'],
+      userMessage: ["[data-testid=\"user-query\"]", "[class*=\"query\"]"],
     },
   },
   {
@@ -137,6 +145,7 @@ export const PROVIDERS = [
       input: ['textarea', 'div[contenteditable="true"][role="textbox"]'],
       response: ['[data-content="ai-message"]', '.response-message-content', '.ac-textBlock'],
       stop: ['button[aria-label*="Stop" i]'],
+      userMessage: ["[data-content=\"user-message\"]", ".user-message-content"],
     },
   },
   {
@@ -151,6 +160,7 @@ export const PROVIDERS = [
       input: ['textarea', '.ProseMirror[contenteditable="true"]'],
       response: ['[data-testid="message"]', '[class*="message-content"]', '.markdown-container'],
       stop: ['button[aria-label*="Stop" i]'],
+      userMessage: ["[data-testid=\"user-message\"]", "[class*=\"user-message\"]"],
     },
   },
 ];
