@@ -7,6 +7,7 @@
   "permissions": [
     "sidePanel",
     "tabs",
+    "tabGroups",
     "storage",
     "scripting",
     "unlimitedStorage"

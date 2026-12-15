@@ -70,7 +70,7 @@ export async function mountWorkflowsView(el, state, { req, toast, onState }) {
   function renderRunPanel(run) {
     const statusIcon = { running: '▶', done: '✓', failed: '✕', partial: '◐', cancelled: '■', interrupted: '⏸' };
     const steps = run.steps.map((s) => {
-      const live = state.chunks[s.id];
+      const live = (s.status === 'running' || s.status === 'retrying') ? state.chunks[s.id] : null;
       let body;
       if (live) {
         body = `<pre class="step-live">${escapeHtml(live)}${s.status === 'running' ? '▍' : ''}</pre>`;

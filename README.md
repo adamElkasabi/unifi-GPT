@@ -81,8 +81,13 @@ tests/                   Node test suite incl. a mocked end-to-end run
   page never confirms it, the worker checks the composer — a stuck draft
   triggers an automatic re-send, while a submitted prompt is watched on the
   page until the answer settles.
+- **Live streaming:** while a step waits for the answer, the worker mirrors
+  the provider's response area into the run panel every second — answers
+  appear as they type instead of all at once when the provider finishes.
 - **Sends never steal focus:** prompts are dispatched to provider tabs in
-  the background, so you stay on whatever tab you are using.
+  the background, newly opened provider tabs do not activate, and they are
+  collected into a single collapsed **Unifi GPT** tab group so the tab
+  strip stays clean.
 - **Development:** `npm test` (unit + mocked e2e), `npm run check`,
   `npm run build:bridge` (recompile adapters after editing `build/entries`).
 

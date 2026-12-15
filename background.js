@@ -313,6 +313,30 @@ async function deliverToTab(providerId, tabId, message) {
 }
 
 /** Find (or open) the provider's tab and make sure it is ready. */
+// Tabs the extension opens are collected into one collapsed group so fresh
+// provider chats never litter the tab strip (and they open in the
+// background — the user's current tab keeps focus).
+let providerGroupId = null;
+async function addToProviderGroup(tabId) {
+  try {
+    if (typeof chrome.tabs.group !== 'function' || !chrome.tabGroups
+        || typeof chrome.tabGroups.update !== 'function') return;
+    let groupId = providerGroupId;
+    if (groupId != null) {
+      const alive = await chrome.tabGroups.get(groupId).catch(() => null);
+      if (!alive) groupId = null;
+    }
+    if (groupId == null) {
+      groupId = await chrome.tabs.group({ tabIds: [tabId] });
+      providerGroupId = groupId;
+      await chrome.tabGroups.update(groupId, { collapsed: true, title: 'Unifi GPT', color: 'purple' });
+    } else {
+      await chrome.tabs.group({ groupId, tabIds: [tabId] });
+      await chrome.tabGroups.update(groupId, { collapsed: true });
+    }
+  } catch { /* best effort — grouping must never break a send */ }
+}
+
 async function ensureTab(providerId, { createIfMissing = true } = {}) {
   const provider = PROVIDER_BY_ID[providerId];
   if (!provider) throw new Error(`Unknown provider ${providerId}`);
@@ -338,9 +362,10 @@ async function ensureTab(providerId, { createIfMissing = true } = {}) {
     } catch { /* fall through and create a fresh tab */ }
   }
 
-  const tab = await chrome.tabs.create({ url: provider.home, active: true });
+  const tab = await chrome.tabs.create({ url: provider.home, active: false });
   connections[providerId] = { status: 'loading', tabId: tab.id };
   broadcast({ t: 'conn', connections });
+  void addToProviderGroup(tab.id);
   // Wait for load + content script.
   const ready = await waitForTabReady(providerId, tab.id, 30_000);
   if (!ready) throw new Error(`${provider.name} tab did not finish loading`);
@@ -432,7 +457,10 @@ async function sendAndWait(providerId, text, { runId, stepId, serial = false, ti
     });
     if (result && typeof result === 'object' && result.ok === true) {
       const w = waiters.get(requestId);
-      if (w) w.delivered = true;
+      if (w) {
+        w.delivered = true;
+        startLiveStream(w, tabId);
+      }
     } else if (result && typeof result === 'object' && result.ok === false) {
       settleWaiter(requestId, Object.assign(new Error(result.error || `Delivery rejected by ${nameOf(providerId)}`), {
         delivered: false, provider: providerId,
@@ -467,6 +495,7 @@ const RECOVERY_POLL_MS = 1500;
 const RECOVERY_STABLE_MS = 3000;
 const RECOVERY_LOST_PROMPT_MS = 20_000;
 const RECOVERY_GIVEUP_MS = 120_000;
+const LIVE_STREAM_MS = 1000;
 
 /** Read busy/response/composer state from a provider page (no content script
  *  needed — a plain injected function with per-provider selectors). */
@@ -505,6 +534,14 @@ async function readProviderDom(tabId, selectors) {
         const el = inputs[inputs.length - 1];
         inputText = (el.innerText ?? el.value ?? '').trim();
       }
+      // Most recent user-message bubble — positive evidence that a prompt
+      // was actually accepted by the provider.
+      let lastUserMessage = '';
+      const userMsgs = q(sel.userMessage ?? []).filter(visible);
+      for (let i = userMsgs.length - 1; i >= 0; i -= 1) {
+        const t = (userMsgs[i].innerText ?? '').trim();
+        if (t) { lastUserMessage = t; break; }
+      }
       const signInPattern = /^(sign\s?in|log\s?in|login|登录|登入)$/i;
       let loggedOut = false;
       for (const el of document.querySelectorAll('a, button, [role="button"]')) {
@@ -512,7 +549,7 @@ async function readProviderDom(tabId, selectors) {
         const label = (el.textContent ?? '').trim().replace(/\s+/g, ' ');
         if (label && label.length <= 24 && signInPattern.test(label)) { loggedOut = true; break; }
       }
-      return { busy, text, inputText, loggedOut, hasComposer: inputs.length > 0 };
+      return { busy, text, inputText, lastUserMessage, loggedOut, hasComposer: inputs.length > 0 };
     },
     args: [selectors],
   });
@@ -523,6 +560,7 @@ async function readProviderDom(tabId, selectors) {
 function startNavigationRecovery(waiter, tabId) {
   if (waiter.recoveryStarted) return;
   waiter.recoveryStarted = true;
+  if (waiter.poll) clearInterval(waiter.poll); // live-stream poll hands over
   const { requestId, providerId } = waiter;
   const selectors = PROVIDER_BY_ID[providerId]?.selectors;
   if (!selectors) {
@@ -625,6 +663,47 @@ function startNavigationRecovery(waiter, tabId) {
   });
 }
 
+// While a delivered prompt waits for RESPONSE_DONE, mirror the provider's
+// response area into the UI every second. Content-script chunk emission is
+// suppressed during provider "thinking" states, which made the run panel
+// look frozen until the full answer landed. The first snapshot is a
+// baseline (it may hold the previous turn's answer); only later changes
+// are broadcast.
+function startLiveStream(waiter, tabId) {
+  const { requestId, providerId } = waiter;
+  const selectors = PROVIDER_BY_ID[providerId]?.selectors;
+  if (!selectors) return;
+  if (waiter.poll) clearInterval(waiter.poll);
+  let baseline = null;
+  let lastSent = null;
+  let inFlight = false;
+  const poll = setInterval(async () => {
+    if (inFlight) return;
+    if (!waiters.has(requestId)) { clearInterval(poll); return; }
+    inFlight = true;
+    try {
+      const snap = await readProviderDom(tabId, selectors);
+      if (!waiters.has(requestId)) { clearInterval(poll); return; }
+      if (!snap) return;
+      const text = (snap.text ?? '').trim();
+      if (baseline === null) {
+        baseline = text;
+        lastSent = text;
+        return;
+      }
+      if (text && text !== lastSent) {
+        lastSent = text;
+        broadcast({
+          t: 'chunk', runId: waiter.runId, requestId,
+          provider: providerId, stepId: waiter.stepId, text,
+        });
+      }
+    } catch { /* tab busy or navigating — retry next tick */ }
+    finally { inFlight = false; }
+  }, LIVE_STREAM_MS);
+  waiter.poll = poll;
+}
+
 // The content script reported error.send_unconfirmed: it dispatched the
 // prompt but never observed the provider accept it. Two possibilities:
 //   (a) the send actually went through — the answer is (or will be) in the
@@ -634,6 +713,7 @@ function startNavigationRecovery(waiter, tabId) {
 function startSendRecovery(waiter, tabId) {
   if (waiter.recoveryStarted) return;
   waiter.recoveryStarted = true;
+  if (waiter.poll) clearInterval(waiter.poll); // live-stream poll hands over
   const { requestId, providerId } = waiter;
   const selectors = PROVIDER_BY_ID[providerId]?.selectors;
   if (!selectors) {
@@ -661,7 +741,13 @@ function startSendRecovery(waiter, tabId) {
 
     const startedAt = Date.now();
     const baselineText = (baseline.text ?? '').trim();
+    const promptCore = (waiter.promptText ?? '').trim().slice(0, 80);
     let sawNewText = false;
+    // The provider already rendered our prompt as a user message → the send
+    // went through. Never auto-re-send after that (that is how Grok ended up
+    // answering the same prompt twice).
+    let sawSentEvidence = Boolean(promptCore && (baseline.lastUserMessage ?? '').includes(promptCore));
+    let draftHits = 0;
     let lastText = baselineText;
     let lastChange = Date.now();
 
@@ -682,12 +768,16 @@ function startSendRecovery(waiter, tabId) {
       }
       const elapsed = Date.now() - startedAt;
 
-      // (b) Draft still in the composer and nothing is generating → the
-      //     send genuinely failed → retryable.
-      if (!sawNewText && !snap.busy && elapsed >= 2000) {
-        const prompt = (waiter.promptText ?? '').trim().slice(0, 120);
-        const draftStillThere = prompt && (snap.inputText ?? '').includes(prompt.slice(0, 80));
-        if (draftStillThere) {
+      if (promptCore && (snap.lastUserMessage ?? '').includes(promptCore)) {
+        sawSentEvidence = true;
+      }
+
+      // (b) Draft still in the composer — but only after repeated, consistent
+      //     sightings with no busy signal and no submission evidence.
+      if (!sawNewText && !sawSentEvidence && !snap.busy && elapsed >= 3000
+          && promptCore && (snap.inputText ?? '').includes(promptCore)) {
+        draftHits += 1;
+        if (draftHits >= 2) {
           clearInterval(poll);
           settleWaiter(requestId, Object.assign(
             new Error(`${nameOf(providerId)} did not submit the prompt — it is still in the composer`),
@@ -695,6 +785,8 @@ function startSendRecovery(waiter, tabId) {
           ));
           return;
         }
+      } else {
+        draftHits = 0;
       }
 
       // (a) New answer text arrived and finished settling → resolve.
