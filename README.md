@@ -77,6 +77,12 @@ tests/                   Node test suite incl. a mocked end-to-end run
   in-flight request. The worker notices the navigation, waits for the new
   document, and collects the finished answer straight from the page DOM
   (busy-indicator + response-element polling with a stability window).
+- **Unconfirmed-send recovery:** if a provider accepts the prompt but the
+  page never confirms it, the worker checks the composer — a stuck draft
+  triggers an automatic re-send, while a submitted prompt is watched on the
+  page until the answer settles.
+- **Sends never steal focus:** prompts are dispatched to provider tabs in
+  the background, so you stay on whatever tab you are using.
 - **Development:** `npm test` (unit + mocked e2e), `npm run check`,
   `npm run build:bridge` (recompile adapters after editing `build/entries`).
 

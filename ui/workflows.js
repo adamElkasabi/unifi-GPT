@@ -71,11 +71,16 @@ export async function mountWorkflowsView(el, state, { req, toast, onState }) {
     const statusIcon = { running: '▶', done: '✓', failed: '✕', partial: '◐', cancelled: '■', interrupted: '⏸' };
     const steps = run.steps.map((s) => {
       const live = state.chunks[s.id];
-      const body = s.status === 'running' || live
-        ? `<pre class="step-live">${escapeHtml(live ?? s.output ?? '')}</pre>`
-        : s.output
-          ? `<pre class="step-live done">${escapeHtml(s.output.slice(0, 400))}${s.output.length > 400 ? '…' : ''}</pre>`
-          : '';
+      let body;
+      if (live) {
+        body = `<pre class="step-live">${escapeHtml(live)}${s.status === 'running' ? '▍' : ''}</pre>`;
+      } else if (s.status === 'running') {
+        body = `<pre class="step-live"><span class="dim">Waiting for ${escapeHtml(nameFor(s.provider))} to respond…</span></pre>`;
+      } else if (s.output) {
+        body = `<pre class="step-live done">${escapeHtml(s.output.slice(0, 400))}${s.output.length > 400 ? '…' : ''}</pre>`;
+      } else {
+        body = '';
+      }
       return `
         <div class="step ${s.status}" data-step="${escapeHtml(s.id)}">
           <div class="step-head">
