@@ -537,3 +537,106 @@ test('regression: a discarded provider tab is revived, not duplicated', { timeou
   }), 'run should finish');
   assert.equal(stored.get('activeRun').steps[0].output, 'DeepSeek is awake');
 });
+
+test('background: full-tab UI requests (sender.tab set) still get a response', { timeout: 5000 }, async () => {
+  await import('../background.js');
+
+  // An extension page opened as a full tab has sender.tab set — it must be
+  // routed to the UI handler, not the content-script path (which never
+  // responds and surfaces as "The message port closed before a response
+  // was received" in the full-tab UI).
+  const handler = listeners.onMessage[0];
+  const response = await new Promise((resolve, reject) => {
+    const result = handler(
+      { t: 'state' },
+      { tab: { id: 77, url: 'chrome-extension://unifi/ui/app.html' } },
+      resolve,
+    );
+    if (result !== true) reject(new Error('listener did not claim the channel'));
+  });
+  assert.equal(response.ok, true);
+  assert.ok(response.providers.some((p) => p.id === 'chatgpt'));
+});
+
+test('regression: unconfirmed send with the draft still in the composer is retried', { timeout: 20000 }, async () => {
+  await import('../background.js');
+  domState = { busy: false, text: '', inputText: '', loggedOut: false, hasComposer: true };
+
+  const res = await uiRequest({ t: 'send', provider: 'chatgpt', text: 'retry the unconfirmed send' });
+  const run = res.run;
+  assert.ok(await waitFor(() => sentToTabs.some(
+    (s) => s.message.action === 'SEND_MESSAGE' && s.message.workflowId === run.id,
+  )));
+  const first = sentToTabs.find(
+    (s) => s.message.action === 'SEND_MESSAGE' && s.message.workflowId === run.id,
+  ).message;
+
+  // The content script dispatched but never saw the provider accept it,
+  // and the draft is still sitting in the composer → must not fail blind.
+  domState = { busy: false, text: '', inputText: 'retry the unconfirmed send', loggedOut: false, hasComposer: true };
+  contentEvent({
+    action: 'RESPONSE_DONE',
+    provider: 'chatgpt',
+    requestId: first.requestId,
+    workflowId: run.id,
+    payload: '[Error: error.send_unconfirmed]',
+  });
+
+  // The DOM watcher detects the stuck draft (≈3s) and executeStep re-sends.
+  assert.ok(await waitFor(() => sentToTabs.filter(
+    (s) => s.message.action === 'SEND_MESSAGE' && s.message.workflowId === run.id,
+  ).length >= 2, 10000), 'step should retry the send');
+
+  const sends = sentToTabs.filter(
+    (s) => s.message.action === 'SEND_MESSAGE' && s.message.workflowId === run.id,
+  );
+  const second = sends[sends.length - 1].message;
+  domState = { busy: false, text: '', inputText: '', loggedOut: false, hasComposer: true };
+  contentEvent({
+    action: 'RESPONSE_DONE',
+    provider: 'chatgpt',
+    requestId: second.requestId,
+    workflowId: run.id,
+    payload: 'Second attempt landed',
+  });
+
+  assert.ok(await waitFor(() => {
+    const a = stored.get('activeRun');
+    return a && a.id === run.id && a.status === 'done';
+  }, 10000), 'run should finish after the retry');
+  assert.equal(stored.get('activeRun').steps[0].output, 'Second attempt landed');
+});
+
+test('regression: unconfirmed send that actually went through resolves from the page', { timeout: 20000 }, async () => {
+  await import('../background.js');
+  domState = { busy: false, text: '', inputText: '', loggedOut: false, hasComposer: true };
+
+  const res = await uiRequest({ t: 'send', provider: 'claude', text: 'unconfirmed but delivered' });
+  const run = res.run;
+  assert.ok(await waitFor(() => sentToTabs.some(
+    (s) => s.message.action === 'SEND_MESSAGE' && s.message.workflowId === run.id,
+  )));
+  const sendMsg = sentToTabs.find(
+    (s) => s.message.action === 'SEND_MESSAGE' && s.message.workflowId === run.id,
+  ).message;
+
+  // Composer cleared (the prompt left) but confirmation never arrived;
+  // the answer then renders in the page — the watcher must pick it up.
+  domState = { busy: true, text: '', inputText: '', loggedOut: false, hasComposer: true };
+  contentEvent({
+    action: 'RESPONSE_DONE',
+    provider: 'claude',
+    requestId: sendMsg.requestId,
+    workflowId: run.id,
+    payload: '[Error: error.send_unconfirmed]',
+  });
+  setTimeout(() => {
+    domState = { busy: false, text: 'Claude answered via DOM recovery', inputText: '', loggedOut: false, hasComposer: true };
+  }, 1200);
+
+  assert.ok(await waitFor(() => {
+    const a = stored.get('activeRun');
+    return a && a.id === run.id && a.status === 'done';
+  }, 12000), 'run should finish via send recovery');
+  assert.equal(stored.get('activeRun').steps[0].output, 'Claude answered via DOM recovery');
+});

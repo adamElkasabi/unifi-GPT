@@ -419,14 +419,8 @@ async function sendAndWait(providerId, text, { runId, stepId, serial = false, ti
   waiter.tabId = tabId;
   waiter.promptText = text;
 
-  // Gemini and Claude stall when their tab is in the background, and serial
-  // Grok turns can delay the answer in a hidden tab (stolen from Multi-AI
-  // Chat): activate the tab before dispatching.
-  if (providerId === 'gemini' || providerId === 'claude' || (providerId === 'grok' && serial)) {
-    try {
-      await chrome.tabs.update(tabId, { active: true });
-    } catch { /* best effort */ }
-  }
+  // Note: sends never steal focus — the prompt is dispatched to the
+  // provider tab in the background so the user stays where they are.
 
   try {
     const result = await deliverToTab(providerId, tabId, {
@@ -623,6 +617,99 @@ function startNavigationRecovery(waiter, tabId) {
       if (sawNewText && !snap.busy && lastText && Date.now() - lastChange >= RECOVERY_STABLE_MS) {
         clearInterval(poll);
         settleWaiter(requestId, null, lastText);
+      }
+    }, RECOVERY_POLL_MS);
+    waiter.poll = poll;
+  })().catch((error) => {
+    giveUp(errText(error), true);
+  });
+}
+
+// The content script reported error.send_unconfirmed: it dispatched the
+// prompt but never observed the provider accept it. Two possibilities:
+//   (a) the send actually went through — the answer is (or will be) in the
+//       response area; resolve with it once it settles;
+//   (b) the prompt never left the composer — fail with delivered:false so
+//       executeStep re-sends instead of burning the whole step.
+function startSendRecovery(waiter, tabId) {
+  if (waiter.recoveryStarted) return;
+  waiter.recoveryStarted = true;
+  const { requestId, providerId } = waiter;
+  const selectors = PROVIDER_BY_ID[providerId]?.selectors;
+  if (!selectors) {
+    settleWaiter(requestId, Object.assign(
+      new Error(`${nameOf(providerId)} did not confirm the send`),
+      { delivered: true, provider: providerId },
+    ));
+    return;
+  }
+
+  const giveUp = (message, delivered) => {
+    settleWaiter(requestId, Object.assign(new Error(message), { delivered, provider: providerId }));
+  };
+
+  (async () => {
+    let baseline;
+    try {
+      baseline = await readProviderDom(tabId, selectors);
+    } catch { baseline = null; }
+    if (!waiters.has(requestId)) return;
+    if (!baseline) {
+      giveUp(`${nameOf(providerId)} did not confirm the send`, true);
+      return;
+    }
+
+    const startedAt = Date.now();
+    const baselineText = (baseline.text ?? '').trim();
+    let sawNewText = false;
+    let lastText = baselineText;
+    let lastChange = Date.now();
+
+    const poll = setInterval(async () => {
+      if (!waiters.has(requestId)) { clearInterval(poll); return; }
+      let snap;
+      try {
+        snap = await readProviderDom(tabId, selectors);
+      } catch { return; } // transient — keep polling
+      if (!waiters.has(requestId)) { clearInterval(poll); return; }
+      if (!snap) return;
+
+      const candidate = (snap.text ?? '').trim();
+      if (candidate && candidate !== baselineText) sawNewText = true;
+      if (candidate !== lastText) {
+        lastText = candidate;
+        lastChange = Date.now();
+      }
+      const elapsed = Date.now() - startedAt;
+
+      // (b) Draft still in the composer and nothing is generating → the
+      //     send genuinely failed → retryable.
+      if (!sawNewText && !snap.busy && elapsed >= 2000) {
+        const prompt = (waiter.promptText ?? '').trim().slice(0, 120);
+        const draftStillThere = prompt && (snap.inputText ?? '').includes(prompt.slice(0, 80));
+        if (draftStillThere) {
+          clearInterval(poll);
+          settleWaiter(requestId, Object.assign(
+            new Error(`${nameOf(providerId)} did not submit the prompt — it is still in the composer`),
+            { delivered: false, provider: providerId },
+          ));
+          return;
+        }
+      }
+
+      // (a) New answer text arrived and finished settling → resolve.
+      if (sawNewText && !snap.busy && lastText
+          && Date.now() - lastChange >= RECOVERY_STABLE_MS) {
+        clearInterval(poll);
+        settleWaiter(requestId, null, lastText);
+        return;
+      }
+
+      // Nothing at all happened → give up (the 10-minute waiter timeout
+      // still backs everything up).
+      if (elapsed > RECOVERY_GIVEUP_MS) {
+        clearInterval(poll);
+        giveUp(`Response never arrived after ${nameOf(providerId)} accepted the prompt`, true);
       }
     }, RECOVERY_POLL_MS);
     waiter.poll = poll;
@@ -1008,14 +1095,21 @@ async function newProviderChat(providerId) {
 // ---------------------------------------------------------------------------
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (sender.tab) {
-    handleContentMessage(message, sender).catch(() => {});
-    return false;
+  // Route by shape, NOT by sender.tab: an extension page opened as a full
+  // tab also has sender.tab set, and must not be treated as a content
+  // script — that path never responds, which surfaces in the full-tab UI
+  // as "The message port closed before a response was received". UI
+  // requests always carry `t`; content-script events carry `action`.
+  if (message && typeof message === 'object' && 't' in message) {
+    handleUiMessage(message, sender)
+      .then((result) => sendResponse({ ok: true, ...result }))
+      .catch((error) => sendResponse({ ok: false, error: errText(error) }));
+    return true; // async
   }
-  handleUiMessage(message, sender)
-    .then((result) => sendResponse({ ok: true, ...result }))
-    .catch((error) => sendResponse({ ok: false, error: errText(error) }));
-  return true; // async
+  if (sender && sender.tab) {
+    handleContentMessage(message, sender).catch(() => {});
+  }
+  return false;
 });
 
 function handleContentMessage(message, sender) {
@@ -1024,6 +1118,19 @@ function handleContentMessage(message, sender) {
       const waiter = waiters.get(message.requestId);
       if (!waiter) return Promise.resolve();
       if (isErrorPayload(message.payload)) {
+        // The content script gave up waiting for send confirmation
+        // (error.send_unconfirmed). The prompt may still have been
+        // submitted — the answer could be streaming right now — or it may
+        // never have left the composer. Watch the page and decide instead
+        // of failing blind.
+        if (String(message.payload).includes('send_unconfirmed')
+            && waiter.delivered && waiter.promptText) {
+          startSendRecovery(
+            waiter,
+            sender && sender.tab ? sender.tab.id : waiter.tabId,
+          );
+          return Promise.resolve();
+        }
         settleWaiter(message.requestId, Object.assign(
           new Error(decodeProviderError(message.payload, nameOf)),
           { delivered: waiter.delivered, provider: waiter.providerId },
