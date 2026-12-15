@@ -72,6 +72,11 @@ tests/                   Node test suite incl. a mocked end-to-end run
 ```
 
 - **No build step is required to install** — `content/*.js` ships compiled.
+- **Hard-navigation recovery:** some providers switch to the conversation URL
+  with a real page load after the first send, destroying the content script's
+  in-flight request. The worker notices the navigation, waits for the new
+  document, and collects the finished answer straight from the page DOM
+  (busy-indicator + response-element polling with a stability window).
 - **Development:** `npm test` (unit + mocked e2e), `npm run check`,
   `npm run build:bridge` (recompile adapters after editing `build/entries`).
 

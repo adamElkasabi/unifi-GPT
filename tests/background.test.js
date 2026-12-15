@@ -27,6 +27,18 @@ function makeTabState() {
   return [...fakeTabs];
 }
 
+// DOM snapshot returned to injected readProviderDom() calls — tests mutate
+// this to simulate what the provider page looks like over time.
+let domState = { busy: false, text: '', inputText: '', loggedOut: false, hasComposer: true };
+let tabSeq = 100;
+const createdTabIds = [];
+const reloadedTabIds = [];
+
+function fireTabEvent(tabId, changeInfo) {
+  const tab = fakeTabs.find((t) => t.id === tabId);
+  for (const fn of listeners.tabsUpdated) fn(tabId, changeInfo, tab ? { ...tab } : { id: tabId });
+}
+
 const chromeMock = {
   runtime: {
     id: 'unifi-test',
@@ -55,8 +67,32 @@ const chromeMock = {
       return Promise.resolve({ ok: true });
     },
     create: (props) => {
-      const tab = { id: 99, url: props.url, status: 'complete', windowId: 1, lastAccessed: Date.now() };
+      const tab = {
+        id: ++tabSeq, url: props.url, status: 'loading', windowId: 1, lastAccessed: Date.now(),
+      };
       fakeTabs.push(tab);
+      createdTabIds.push(tab.id);
+      // Emulate Chrome: the new tab fires "loading" (while our state update is
+      // already committed) and then "complete" shortly after.
+      setTimeout(() => {
+        fireTabEvent(tab.id, { status: 'loading' });
+        setTimeout(() => {
+          tab.status = 'complete';
+          fireTabEvent(tab.id, { status: 'complete' });
+        }, 60);
+      }, 0);
+      return Promise.resolve({ ...tab });
+    },
+    reload: (id) => {
+      const tab = fakeTabs.find((t) => t.id === id);
+      if (!tab) return Promise.reject(new Error('no tab'));
+      reloadedTabIds.push(id);
+      tab.discarded = false;
+      tab.status = 'loading';
+      setTimeout(() => {
+        tab.status = 'complete';
+        fireTabEvent(id, { status: 'complete' });
+      }, 80);
       return Promise.resolve({ ...tab });
     },
     update: (id, props) => {
@@ -72,7 +108,14 @@ const chromeMock = {
     update: () => Promise.resolve({}),
   },
   scripting: {
-    executeScript: () => Promise.resolve([{ frameId: 0, documentId: 'doc1', result: undefined }]),
+    executeScript: (opts = {}) => {
+      if (Array.isArray(opts.files)) {
+        // content-script injection
+        return Promise.resolve([{ frameId: 0, documentId: 'doc1', result: undefined }]);
+      }
+      // readProviderDom()-style func call: hand back the current page state
+      return Promise.resolve([{ frameId: 0, result: { ...domState } }]);
+    },
   },
   sidePanel: {
     open: () => Promise.resolve(),
@@ -129,6 +172,8 @@ function contentEvent(message, tabId = 7) {
   }, () => {});
 }
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
 async function waitFor(predicate, timeoutMs = 4000) {
   const started = Date.now();
   while (Date.now() - started < timeoutMs) {
@@ -137,6 +182,14 @@ async function waitFor(predicate, timeoutMs = 4000) {
   }
   return false;
 }
+
+// Never let a failed test strand a "running" run: its keepalive interval
+// would keep the test process alive forever.
+test.after(async () => {
+  try {
+    await uiRequest({ t: 'stop' });
+  } catch { /* no active run */ }
+});
 
 // --- tests -------------------------------------------------------------------
 
@@ -362,4 +415,125 @@ test('background: roundtable runs N×4 steps with table history (vars stay out o
   const persisted = stored.get('activeRun');
   assert.equal(persisted.status, 'done');
   assert.equal(persisted.steps.every((s) => s.status === 'done'), true);
+});
+
+test('regression: creating a provider tab mid-send no longer kills the request', { timeout: 15000 }, async () => {
+  // Gemini has no tab yet in this scenario — ensureTab creates one, which
+  // fires a "loading" event. Previously that event rejected the just-registered
+  // waiter with "Gemini tab reloaded" before the prompt was ever delivered.
+  const res = await uiRequest({ t: 'send', provider: 'gemini', text: 'hello gemini' });
+  const run = res.run;
+
+  const delivered = await waitFor(() => sentToTabs.some(
+    (s) => s.message.action === 'SEND_MESSAGE' && s.message.workflowId === run.id,
+  ));
+  assert.ok(delivered, 'prompt should be delivered to the freshly created tab');
+  await sleep(80); // allow the ack to mark the waiter delivered
+
+  // The run must still be alive (no "tab reloaded" failure).
+  let active = stored.get('activeRun');
+  assert.equal(active.status, 'running', 'run must still be running after tab creation');
+  assert.equal(active.steps[0].status, 'running');
+
+  const sendMsg = sentToTabs.find(
+    (s) => s.message.action === 'SEND_MESSAGE' && s.message.workflowId === run.id,
+  ).message;
+  contentEvent({
+    action: 'RESPONSE_DONE',
+    provider: 'gemini',
+    requestId: sendMsg.requestId,
+    workflowId: run.id,
+    payload: 'Hello from Gemini',
+  });
+
+  assert.ok(await waitFor(() => {
+    const a = stored.get('activeRun');
+    return a && a.id === run.id && a.status === 'done';
+  }), 'run should finish');
+  assert.equal(stored.get('activeRun').steps[0].output, 'Hello from Gemini');
+});
+
+test('regression: hard navigation mid-response is recovered from the page DOM', { timeout: 20000 }, async () => {
+  const res = await uiRequest({ t: 'send', provider: 'chatgpt', text: 'survive the reload' });
+  const run = res.run;
+  assert.ok(await waitFor(() => sentToTabs.some(
+    (s) => s.message.action === 'SEND_MESSAGE' && s.message.workflowId === run.id,
+  )));
+  const sendMsg = sentToTabs.find(
+    (s) => s.message.action === 'SEND_MESSAGE' && s.message.workflowId === run.id,
+  ).message;
+  await sleep(80); // waiter marked delivered
+
+  // The provider site hard-navigates (new conversation URL = real page load).
+  const tab7 = fakeTabs.find((t) => t.id === 7);
+  tab7.status = 'loading';
+  domState = { busy: false, text: '', inputText: '', loggedOut: false, hasComposer: true };
+  fireTabEvent(7, { status: 'loading' });
+
+  await sleep(150);
+  // Old behavior: the waiter would already be settled with "tab reloaded".
+  let active = stored.get('activeRun');
+  assert.equal(active.status, 'running', 'waiter must survive the navigation');
+  assert.equal(active.steps[0].status, 'running');
+
+  // New document loads…
+  tab7.status = 'complete';
+  fireTabEvent(7, { status: 'complete' });
+  // …the model starts generating…
+  setTimeout(() => {
+    domState = { busy: true, text: '', inputText: '', loggedOut: false, hasComposer: true };
+  }, 900);
+  // …and finishes streaming its answer.
+  setTimeout(() => {
+    domState = { busy: false, text: 'Recovered answer after reload', inputText: '', loggedOut: false, hasComposer: true };
+  }, 2200);
+
+  assert.ok(await waitFor(() => {
+    const a = stored.get('activeRun');
+    return a && a.id === run.id && a.status === 'done';
+  }, 15000), 'run should finish via DOM recovery');
+
+  const finished = stored.get('activeRun');
+  assert.equal(finished.steps[0].status, 'done');
+  assert.equal(finished.steps[0].output, 'Recovered answer after reload');
+  assert.equal(sendMsg.payload.text, 'survive the reload');
+});
+
+test('regression: a discarded provider tab is revived, not duplicated', { timeout: 15000 }, async () => {
+  // Adopt a discarded DeepSeek tab as the provider's connection (DeepSeek has
+  // not been used by any earlier test, so it starts with no tab at all).
+  const dsTab = {
+    id: 43, url: 'https://chat.deepseek.com/chat', status: 'complete', discarded: true,
+    windowId: 1, lastAccessed: Date.now(),
+  };
+  fakeTabs.push(dsTab);
+  fireTabEvent(43, { status: 'complete' });
+  await sleep(80);
+
+  const createsBefore = createdTabIds.length;
+  const res = await uiRequest({ t: 'send', provider: 'deepseek', text: 'wake up deepseek' });
+  const run = res.run;
+
+  assert.ok(await waitFor(() => sentToTabs.some(
+    (s) => s.message.action === 'SEND_MESSAGE' && s.message.workflowId === run.id && s.tabId === 43,
+  )), 'prompt should go to the revived tab 43');
+  assert.ok(reloadedTabIds.includes(43), 'discarded tab should be reloaded in place');
+  assert.equal(createdTabIds.length, createsBefore, 'no duplicate DeepSeek tab may be created');
+
+  const sendMsg = sentToTabs.find(
+    (s) => s.message.action === 'SEND_MESSAGE' && s.message.workflowId === run.id,
+  ).message;
+  contentEvent({
+    action: 'RESPONSE_DONE',
+    provider: 'deepseek',
+    requestId: sendMsg.requestId,
+    workflowId: run.id,
+    payload: 'DeepSeek is awake',
+  });
+
+  assert.ok(await waitFor(() => {
+    const a = stored.get('activeRun');
+    return a && a.id === run.id && a.status === 'done';
+  }), 'run should finish');
+  assert.equal(stored.get('activeRun').steps[0].output, 'DeepSeek is awake');
 });

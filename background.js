@@ -214,7 +214,12 @@ async function refreshConnections() {
   for (const provider of PROVIDERS) {
     const list = candidates[provider.id].sort((a, b) => (b.lastAccessed ?? 0) - (a.lastAccessed ?? 0));
     const current = connections[provider.id];
-    const chosen = list.find((t) => t.id === current.tabId) ?? list.find(isTabUsable) ?? list[0];
+    // Prefer: our current tab if it is usable → any usable tab → our current
+    // tab even if discarded (it gets revived on demand) → newest tab.
+    const chosen = list.find((t) => t.id === current.tabId && isTabUsable(t))
+      ?? list.find(isTabUsable)
+      ?? list.find((t) => t.id === current.tabId)
+      ?? list[0];
     if (!chosen) {
       if (current.status !== 'no-tab') {
         connections[provider.id] = { status: 'no-tab' };
@@ -244,15 +249,35 @@ function connectionForTabEvent(providerId, tab) {
   broadcast({ t: 'conn', connections });
 }
 
-/** Ask the content script for a status report. */
+/** Ask the content script for a status report, then read the composer state
+ *  directly so the rail shows an honest ready/login status even when the
+ *  content script's own login detector cannot decide (returns null). */
 async function probeConnection(providerId, tabId) {
   const provider = PROVIDER_BY_ID[providerId];
   if (!provider) return;
   try {
     await deliverToTab(providerId, tabId, { action: 'CHECK_STATUS', provider: providerId });
+    let status = 'unknown';
+    let loggedIn;
+    try {
+      const snap = await readProviderDom(tabId, provider.selectors);
+      if (snap) {
+        if (snap.loggedOut) {
+          status = 'login';
+          loggedIn = false;
+        } else if (snap.hasComposer) {
+          status = 'ready';
+          loggedIn = true;
+        }
+      }
+    } catch { /* keep unknown */ }
     const current = connections[providerId];
-    if (current.tabId === tabId && current.status !== 'ready' && current.status !== 'login') {
-      connections[providerId] = { ...current, status: 'unknown', tabId };
+    if (current.tabId === tabId) {
+      connections[providerId] = {
+        ...current, tabId,
+        status: current.status === 'login' && status === 'unknown' ? 'login' : status,
+        loggedIn: loggedIn ?? current.loggedIn,
+      };
       broadcast({ t: 'conn', connections });
     }
   } catch (error) {
@@ -297,10 +322,22 @@ async function ensureTab(providerId, { createIfMissing = true } = {}) {
   }
   await refreshConnections();
   const again = connections[providerId];
-  if (again.tabId && isTabUsable(await chrome.tabs.get(again.tabId).catch(() => null))) {
-    return again.tabId;
-  }
+  let existing = again.tabId ? await chrome.tabs.get(again.tabId).catch(() => null) : null;
+  if (existing && isTabUsable(existing)) return existing.id;
   if (!createIfMissing) throw new Error(`No open tab for ${provider.name}`);
+
+  // A discarded/frozen tab is revived in place — creating a duplicate tab
+  // each send used to pile up provider tabs and race their load events.
+  if (existing && (existing.discarded || existing.frozen)) {
+    try {
+      connections[providerId] = { status: 'loading', tabId: existing.id };
+      broadcast({ t: 'conn', connections });
+      await chrome.tabs.reload(existing.id);
+      const ready = await waitForTabReady(providerId, existing.id, 30_000);
+      if (ready) return existing.id;
+    } catch { /* fall through and create a fresh tab */ }
+  }
+
   const tab = await chrome.tabs.create({ url: provider.home, active: true });
   connections[providerId] = { status: 'loading', tabId: tab.id };
   broadcast({ t: 'conn', connections });
@@ -355,24 +392,42 @@ function settleWaiter(requestId, error, payload) {
   const waiter = waiters.get(requestId);
   if (!waiter) return;
   clearTimeout(waiter.timer);
+  if (waiter.poll) clearInterval(waiter.poll);
   waiters.delete(requestId);
   if (error) waiter.reject(error);
   else waiter.resolve(payload);
 }
 
-async function sendAndWait(providerId, text, { runId, stepId, timeoutMs = RESPONSE_TIMEOUT_MS }) {
-  const requestId = `${runId}:${stepId}:${uuid()}`;
-  const pending = registerWaiter(requestId, providerId, runId, stepId, timeoutMs);
-  pending.catch(() => {}); // avoid unhandled rejection before delivery settles
+async function sendAndWait(providerId, text, { runId, stepId, serial = false, timeoutMs = RESPONSE_TIMEOUT_MS }) {
+  // Resolve the tab FIRST. Registering the waiter before our own tab creation
+  // used to let the creation's "loading" event kill the waiter immediately
+  // ("X tab reloaded") before the prompt was ever delivered.
   let tabId;
   try {
     tabId = await ensureTab(providerId);
   } catch (error) {
-    settleWaiter(requestId, Object.assign(error, { delivered: false, provider: providerId }));
-    return pending;
+    throw Object.assign(error instanceof Error ? error : new Error(errText(error)), {
+      delivered: false, provider: providerId,
+    });
   }
+
+  const requestId = `${runId}:${stepId}:${uuid()}`;
+  const pending = registerWaiter(requestId, providerId, runId, stepId, timeoutMs);
+  pending.catch(() => {}); // avoid unhandled rejection before delivery settles
   const waiter = waiters.get(requestId);
-  if (!waiter) return pending; // already settled (stopped)
+  if (!waiter) return pending; // stopped synchronously (defensive)
+  waiter.tabId = tabId;
+  waiter.promptText = text;
+
+  // Gemini and Claude stall when their tab is in the background, and serial
+  // Grok turns can delay the answer in a hidden tab (stolen from Multi-AI
+  // Chat): activate the tab before dispatching.
+  if (providerId === 'gemini' || providerId === 'claude' || (providerId === 'grok' && serial)) {
+    try {
+      await chrome.tabs.update(tabId, { active: true });
+    } catch { /* best effort */ }
+  }
+
   try {
     const result = await deliverToTab(providerId, tabId, {
       action: 'SEND_MESSAGE',
@@ -405,6 +460,175 @@ async function stopProvider(providerId, runId) {
   try {
     await deliverToTab(providerId, current.tabId, { action: 'STOP_GENERATION', provider: providerId, workflowId: runId });
   } catch { /* best effort */ }
+}
+
+// ---------------------------------------------------------------------------
+// Navigation recovery — collect the answer straight from the page DOM when a
+// provider hard-navigates mid-request (common: ChatGPT/Gemini switch to the
+// conversation URL with a real page load after the first send, which destroys
+// the content script's in-memory request state).
+// ---------------------------------------------------------------------------
+
+const RECOVERY_POLL_MS = 1500;
+const RECOVERY_STABLE_MS = 3000;
+const RECOVERY_LOST_PROMPT_MS = 20_000;
+const RECOVERY_GIVEUP_MS = 120_000;
+
+/** Read busy/response/composer state from a provider page (no content script
+ *  needed — a plain injected function with per-provider selectors). */
+async function readProviderDom(tabId, selectors) {
+  if (!selectors) return null;
+  const results = await chrome.scripting.executeScript({
+    target: { tabId },
+    func: (sel) => {
+      const visible = (el) => {
+        try {
+          const s = getComputedStyle(el);
+          return s.display !== 'none' && s.visibility !== 'hidden' && el.getClientRects().length > 0;
+        } catch { return false; }
+      };
+      const q = (list) => {
+        const out = [];
+        for (const s of list ?? []) {
+          try { document.querySelectorAll(s).forEach((e) => out.push(e)); } catch { /* invalid selector */ }
+        }
+        return out;
+      };
+      let busy = false;
+      for (const s of sel.stop ?? []) {
+        const el = q([s]).find(visible);
+        if (el && !el.disabled && el.getAttribute('aria-disabled') !== 'true') { busy = true; break; }
+      }
+      const responses = q(sel.response).filter(visible);
+      let text = '';
+      for (let i = responses.length - 1; i >= 0; i -= 1) {
+        const t = (responses[i].innerText ?? '').trim();
+        if (t) { text = t; break; }
+      }
+      const inputs = q(sel.input).filter(visible);
+      let inputText = '';
+      if (inputs.length) {
+        const el = inputs[inputs.length - 1];
+        inputText = (el.innerText ?? el.value ?? '').trim();
+      }
+      const signInPattern = /^(sign\s?in|log\s?in|login|登录|登入)$/i;
+      let loggedOut = false;
+      for (const el of document.querySelectorAll('a, button, [role="button"]')) {
+        if (!(el instanceof HTMLElement) || !visible(el)) continue;
+        const label = (el.textContent ?? '').trim().replace(/\s+/g, ' ');
+        if (label && label.length <= 24 && signInPattern.test(label)) { loggedOut = true; break; }
+      }
+      return { busy, text, inputText, loggedOut, hasComposer: inputs.length > 0 };
+    },
+    args: [selectors],
+  });
+  const first = results?.[0];
+  return first && typeof first.result === 'object' ? first.result : null;
+}
+
+function startNavigationRecovery(waiter, tabId) {
+  if (waiter.recoveryStarted) return;
+  waiter.recoveryStarted = true;
+  const { requestId, providerId } = waiter;
+  const selectors = PROVIDER_BY_ID[providerId]?.selectors;
+  if (!selectors) {
+    settleWaiter(requestId, Object.assign(new Error(`${nameOf(providerId)} tab reloaded`), {
+      delivered: true, provider: providerId,
+    }));
+    return;
+  }
+
+  const giveUp = (message, delivered) => {
+    settleWaiter(requestId, Object.assign(new Error(message), { delivered, provider: providerId }));
+  };
+
+  (async () => {
+    // 1. Wait for the provider tab to finish its navigation (max 30s).
+    const deadline = Date.now() + 30_000;
+    while (Date.now() < deadline) {
+      if (!waiters.has(requestId)) return;
+      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      if (tab && isTabUsable(tab) && tab.status === 'complete') break;
+      await delay(500);
+    }
+    if (!waiters.has(requestId)) return;
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (!tab || !isTabUsable(tab)) {
+      giveUp(`${nameOf(providerId)} tab reloaded`, true);
+      return;
+    }
+
+    // 2. Baseline: what the page shows right now (usually the prompt or an
+    //    older answer). Anything different later counts as the new response.
+    let baseline;
+    try {
+      baseline = await readProviderDom(tabId, selectors);
+    } catch { baseline = null; }
+    if (!waiters.has(requestId)) return;
+    if (!baseline) {
+      giveUp(`${nameOf(providerId)} tab reloaded`, true);
+      return;
+    }
+
+    const startedAt = Date.now();
+    let sawNewText = false;
+    let sawBusy = false;
+    let lastText = null;
+    let lastChange = Date.now();
+
+    const poll = setInterval(async () => {
+      if (!waiters.has(requestId)) { clearInterval(poll); return; }
+      let snap;
+      try {
+        snap = await readProviderDom(tabId, selectors);
+      } catch { return; } // transient (tab mid-load) — keep polling
+      if (!waiters.has(requestId)) { clearInterval(poll); return; }
+      if (!snap) return;
+
+      if (snap.busy) sawBusy = true;
+      const candidate = (snap.text ?? '').trim();
+      if (candidate && candidate !== (baseline.text ?? '').trim()) sawNewText = true;
+      if (candidate !== lastText) {
+        lastText = candidate;
+        lastChange = Date.now();
+      }
+
+      const elapsed = Date.now() - startedAt;
+
+      // 2a. The navigation happened before the prompt was actually submitted:
+      //     the composer still holds our text → safe to retry the send.
+      if (!sawBusy && !sawNewText && elapsed > RECOVERY_LOST_PROMPT_MS) {
+        const prompt = (waiter.promptText ?? '').trim().slice(0, 120);
+        const draftStillThere = prompt && (snap.inputText ?? '').includes(prompt.slice(0, 80));
+        if (draftStillThere) {
+          clearInterval(poll);
+          settleWaiter(requestId, Object.assign(
+            new Error(`${nameOf(providerId)} reloaded before the prompt was sent`),
+            { delivered: false, provider: providerId },
+          ));
+          return;
+        }
+      }
+
+      // 2b. Nothing ever happened after the reload → give up early (the
+      //     original 10-minute timeout still backs everything up).
+      if (!sawBusy && !sawNewText && elapsed > RECOVERY_GIVEUP_MS) {
+        clearInterval(poll);
+        giveUp(`Response lost after ${nameOf(providerId)} reloaded`, true);
+        return;
+      }
+
+      // 2c. New text finished streaming (no busy signal, stable for a few
+      //     seconds) → resolve the waiter with the recovered answer.
+      if (sawNewText && !snap.busy && lastText && Date.now() - lastChange >= RECOVERY_STABLE_MS) {
+        clearInterval(poll);
+        settleWaiter(requestId, null, lastText);
+      }
+    }, RECOVERY_POLL_MS);
+    waiter.poll = poll;
+  })().catch((error) => {
+    giveUp(errText(error), true);
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -634,7 +858,7 @@ async function executeStep(run, step) {
       const ctx = buildCtx(run, step, findStepDef(run, step.id));
       const text = renderTemplate(template, ctx);
       const response = await sendAndWait(step.provider, text, {
-        runId: run.id, stepId: step.id, timeoutMs: RESPONSE_TIMEOUT_MS,
+        runId: run.id, stepId: step.id, serial: !run.parallel, timeoutMs: RESPONSE_TIMEOUT_MS,
       });
       if (isErrorPayload(response)) throw Object.assign(new Error(decodeProviderError(response, nameOf)), { delivered: true });
       step.output = String(response);
@@ -1031,12 +1255,18 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (changeInfo.status === 'loading' && owner) {
     connections[owner.id] = { status: 'loading', tabId };
     broadcast({ t: 'conn', connections });
-    // Reject waiters bound to the navigating provider tab.
-    for (const [requestId, waiter] of [...waiters]) {
-      if (waiter.providerId === owner.id) {
-        settleWaiter(requestId, Object.assign(new Error(`${nameOf(waiter.providerId)} tab reloaded`), {
-          delivered: true, provider: waiter.providerId,
+    // A navigation used to mean instant death for every waiter ("X tab
+    // reload"). Now: prompts that never left get a retryable failure, and
+    // prompts already on the page are recovered by reading the response out
+    // of the DOM after the new document loads.
+    for (const waiter of [...waiters.values()]) {
+      if (waiter.providerId !== owner.id || waiter.recoveryStarted) continue;
+      if (!waiter.delivered) {
+        settleWaiter(waiter.requestId, Object.assign(new Error(`${nameOf(waiter.providerId)} tab reloaded`), {
+          delivered: false, provider: waiter.providerId,
         }));
+      } else {
+        startNavigationRecovery(waiter, tabId);
       }
     }
   }
@@ -1060,10 +1290,9 @@ chrome.tabs.onRemoved.addListener((tabId) => {
     }
   }
   if (changed) broadcast({ t: 'conn', connections });
-  for (const [requestId, waiter] of [...waiters]) {
-    const c = connections[waiter.providerId];
-    if (!c?.tabId) {
-      settleWaiter(requestId, Object.assign(new Error(`${nameOf(waiter.providerId)} tab closed`), {
+  for (const waiter of [...waiters.values()]) {
+    if (waiter.tabId === tabId) {
+      settleWaiter(waiter.requestId, Object.assign(new Error(`${nameOf(waiter.providerId)} tab closed`), {
         delivered: true, provider: waiter.providerId,
       }));
     }
