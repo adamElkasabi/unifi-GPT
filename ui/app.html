@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Unifi GPT</title>
+  <link rel="stylesheet" href="app.css" />
+</head>
+<body>
+  <div id="app">
+    <header id="topbar">
+      <div class="brand">
+        <span class="logo">◈</span>
+        <span class="name">Unifi&nbsp;GPT</span>
+      </div>
+      <div id="run-badge" class="run-badge" hidden title="A run is in progress — click to view"></div>
+      <div class="top-actions">
+        <button id="btn-open-panel" class="ghost sm" title="Open as side panel">◧ Panel</button>
+        <button id="btn-open-tab" class="ghost sm" title="Open as dashboard tab">⊞ Tab</button>
+      </div>
+    </header>
+
+    <div id="layout">
+      <nav id="rail">
+        <div class="nav">
+          <button class="nav-btn active" data-view="chat"><span class="ico">💬</span><span>Chat</span></button>
+          <button class="nav-btn" data-view="history"><span class="ico">🗂</span><span>History</span></button>
+          <button class="nav-btn" data-view="workflows"><span class="ico">⚙︎</span><span>Workflows</span></button>
+          <button class="nav-btn" data-view="settings"><span class="ico">⚒</span><span>Settings</span></button>
+        </div>
+        <div id="rail-providers" class="rail-providers">
+          <div class="rail-label">Providers</div>
+          <div id="rail-provider-list"></div>
+          <button id="btn-open-all" class="ghost sm full">Open missing tabs</button>
+        </div>
+      </nav>
+
+      <main id="view" tabindex="-1"></main>
+    </div>
+
+    <nav id="bottombar">
+      <button class="nav-btn active" data-view="chat"><span class="ico">💬</span><span>Chat</span></button>
+      <button class="nav-btn" data-view="history"><span class="ico">🗂</span><span>History</span></button>
+      <button class="nav-btn" data-view="workflows"><span class="ico">⚙︎</span><span>Flow</span></button>
+      <button class="nav-btn" data-view="settings"><span class="ico">⚒</span><span>Set</span></button>
+    </nav>
+  </div>
+
+  <div id="toasts"></div>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

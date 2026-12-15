@@ -1,0 +1,39 @@
+Unifi GPT — third-party attributions
+====================================
+
+This product contains code derived from the following open-source projects.
+Both are used under the MIT License.
+
+1. Multi-AI Chat
+   Source: https://github.com/TED-H-com/multi-ai-chat
+   Copyright (c) 2026 Theodore Huang (and contributors, including
+   @DaveTseng2019 for v0.2.x contributions)
+   License: MIT
+
+   Used:
+   - The provider content-script framework (send confirmation, streaming /
+     completion detection, semantic response tracking, login detection,
+     structured i18n error protocol) from src/content/base.ts and related
+     modules. Bundled copies of the compiled ChatGPT, Claude, Gemini and
+     Grok adapters ship in content/ (chatgpt.js, claude.js, gemini.js,
+     grok.js).
+   - build/mc-src/ contains the original TypeScript sources for rebuilding
+     the bridge adapters with `npm run build:bridge`.
+   - Multi-model workflow prompt templates (Debate, Consult, Coding,
+     Roundtable) adapted in shared/workflows.js.
+   - The structured error key protocol decoded in shared/errors.js.
+   - Delivery/recovery patterns in background.js (deliverToTab with
+     content-script re-injection, waiter lifecycle).
+
+2. parallel-ai-extension
+   Source: https://github.com/ParkerCai/parallel-ai-extension
+   Copyright (c) 2026 Cria Design LLC
+   License: MIT
+
+   Used:
+   - Composer input / send-button / stop-button selector lists for DeepSeek,
+     Kimi and Qwen (and the general provider selector patterns) adapted into
+     build/entries/*.ts.
+
+No other third-party code is bundled. No telemetry, no remote code, no
+API keys, no servers.
