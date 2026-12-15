@@ -1,0 +1,1117 @@
+// Unifi GPT — background service worker.
+// Orchestrates provider tabs, prompt delivery, response collection, multi-model
+// workflows, history and search. No APIs, no servers — everything drives the
+// provider web pages through your existing logged-in sessions.
+//
+// Delivery/recovery logic adapted from Multi-AI Chat (MIT) — see NOTICE.
+
+import { PROVIDERS, PROVIDER_BY_ID, providerForUrl } from './shared/providers.js';
+import { SearchIndex } from './shared/search.js';
+import {
+  PRESETS,
+  DEFAULT_ROLES,
+  buildPresetRun,
+  normalizeCustomWorkflow,
+  renderTemplate,
+} from './shared/workflows.js';
+import { decodeProviderError, isErrorPayload } from './shared/errors.js';
+
+// ---------------------------------------------------------------------------
+// Constants & state
+// ---------------------------------------------------------------------------
+
+const UI_PORT = 'unifi-ui';
+const RESPONSE_TIMEOUT_MS = 600_000; // 10 minutes — deep reasoning models are slow
+const PARALLEL_DEMAND_MS = 20_000;  // min gap between parallel probes so tabs stay calm
+const CONVO_CAP = 400;
+
+const DEFAULT_SETTINGS = {
+  actionBehavior: 'panel', // 'panel' | 'tab'
+  autoRetry: true,
+  enabled: Object.fromEntries(PROVIDERS.map((p) => [p.id, true])),
+};
+
+/** @type {{status: string, tabId?: number, loggedIn?: boolean|null}[]} */
+const connections = Object.fromEntries(
+  PROVIDERS.map((p) => [p.id, { status: 'no-tab' }]),
+);
+
+/** @type {Map<string, any>} requestId -> waiter */
+const waiters = new Map();
+
+/** @type {Set<chrome.runtime.Port>} */
+const uiPorts = new Set();
+
+/** @type {any} */
+let activeRun = null;
+let runChain = Promise.resolve();
+let settings = { ...DEFAULT_SETTINGS };
+let keepaliveTimer = null;
+let initialized = null;
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+const uuid = () => (crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`);
+const errText = (e) => (e instanceof Error ? e.message : String(e));
+const nameOf = (id) => PROVIDER_BY_ID[id]?.name ?? id;
+
+function broadcast(message) {
+  for (const port of uiPorts) {
+    try {
+      port.postMessage(message);
+    } catch {
+      uiPorts.delete(port);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Storage
+// ---------------------------------------------------------------------------
+
+async function loadSettings() {
+  const stored = await chrome.storage.local.get('settings');
+  settings = {
+    ...DEFAULT_SETTINGS,
+    ...(stored.settings ?? {}),
+    enabled: { ...DEFAULT_SETTINGS.enabled, ...(stored.settings?.enabled ?? {}) },
+  };
+  return settings;
+}
+
+async function saveSettings(patch) {
+  settings = { ...settings, ...patch };
+  await chrome.storage.local.set({ settings });
+  return settings;
+}
+
+async function loadActiveRun() {
+  const stored = await chrome.storage.local.get('activeRun');
+  const run = stored.activeRun ?? null;
+  if (run && run.status === 'running') {
+    // The worker died mid-run (browser restart or idle termination).
+    run.status = 'interrupted';
+    await chrome.storage.local.set({ activeRun: run });
+    broadcast({ t: 'run', run });
+  }
+  activeRun = run;
+  return activeRun;
+}
+
+async function persistRun(run) {
+  // A cancelled run must not clobber a newer run that started meanwhile.
+  if (activeRun && activeRun.id !== run.id && activeRun.status === 'running') return;
+  activeRun = run;
+  await chrome.storage.local.set({ activeRun: run });
+  broadcast({ t: 'run', run });
+}
+
+async function loadConvos() {
+  const stored = await chrome.storage.local.get('convos');
+  return stored.convos ?? [];
+}
+
+async function saveConvos(convos) {
+  // Cap history: drop the oldest finished conversations first.
+  let kept = convos;
+  if (kept.length > CONVO_CAP) {
+    const sorted = [...kept].sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+    kept = sorted.slice(0, CONVO_CAP);
+  }
+  await chrome.storage.local.set({ convos: kept });
+  indexDirty = true;
+  broadcast({ t: 'hist' });
+  return kept;
+}
+
+// ---------------------------------------------------------------------------
+// Search index (lazy, invalidated on writes)
+// ---------------------------------------------------------------------------
+
+let searchIndex = null;
+let indexDirty = true;
+
+function convoSearchText(convo) {
+  const parts = [convo.title ?? '', convo.input ?? ''];
+  for (const m of convo.messages ?? []) {
+    const who = m.label ?? (m.role === 'user' ? 'You' : PROVIDER_BY_ID[m.provider]?.name ?? '');
+    parts.push(`${who}: ${m.text ?? ''}`);
+  }
+  return parts.join('\n');
+}
+
+async function getSearchIndex() {
+  if (searchIndex && !indexDirty) return searchIndex;
+  const convos = await loadConvos();
+  searchIndex = new SearchIndex();
+  for (const convo of convos) {
+    searchIndex.add({
+      id: convo.id,
+      title: convo.title,
+      provider: convo.provider ?? '',
+      type: convo.type,
+      ts: convo.updatedAt ?? convo.createdAt ?? 0,
+      text: convoSearchText(convo),
+    });
+  }
+  indexDirty = false;
+  return searchIndex;
+}
+
+async function searchHistory(q, opts = {}) {
+  const index = await getSearchIndex();
+  const convos = await loadConvos();
+  const byId = new Map(convos.map((c) => [c.id, c]));
+  const hits = index.search(q, {
+    provider: opts.provider || undefined,
+    type: opts.type || undefined,
+    limit: opts.limit ?? 50,
+    docs: (id) => {
+      const c = byId.get(id);
+      return c ? { title: c.title, text: convoSearchText(c) } : null;
+    },
+  });
+  return hits.map((h) => {
+    const convo = byId.get(h.id);
+    return {
+      id: h.id,
+      score: h.score,
+      snippet: h.snippet,
+      title: convo?.title ?? '',
+      type: convo?.type ?? 'chat',
+      provider: convo?.provider ?? '',
+      preset: convo?.preset ?? '',
+      updatedAt: convo?.updatedAt ?? 0,
+      messageCount: convo?.messages?.length ?? 0,
+    };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Connections — track one usable tab per provider
+// ---------------------------------------------------------------------------
+
+function isTabUsable(tab) {
+  return Boolean(tab && !tab.discarded && !tab.frozen && tab.status !== 'loading');
+}
+
+async function refreshConnections() {
+  let tabs = [];
+  try {
+    tabs = await chrome.tabs.query({});
+  } catch {
+    return;
+  }
+  const candidates = Object.fromEntries(PROVIDERS.map((p) => [p.id, []]));
+  for (const tab of tabs) {
+    const provider = providerForUrl(tab.url);
+    if (!provider) continue;
+    candidates[provider.id].push(tab);
+  }
+  for (const provider of PROVIDERS) {
+    const list = candidates[provider.id].sort((a, b) => (b.lastAccessed ?? 0) - (a.lastAccessed ?? 0));
+    const current = connections[provider.id];
+    const chosen = list.find((t) => t.id === current.tabId) ?? list.find(isTabUsable) ?? list[0];
+    if (!chosen) {
+      if (current.status !== 'no-tab') {
+        connections[provider.id] = { status: 'no-tab' };
+        broadcast({ t: 'conn', connections });
+      }
+      continue;
+    }
+    if (current.tabId === chosen.id && current.status !== 'no-tab' && current.status !== 'loading') {
+      continue; // keep known state; probes update it
+    }
+    const status = isTabUsable(chosen) ? (current.status === 'no-tab' || current.status === 'loading' ? 'loading' : current.status) : 'loading';
+    connections[provider.id] = { status, tabId: chosen.id, loggedIn: current.loggedIn };
+    broadcast({ t: 'conn', connections });
+    if (isTabUsable(chosen)) void probeConnection(provider.id, chosen.id);
+  }
+}
+
+function connectionForTabEvent(providerId, tab) {
+  const current = connections[providerId];
+  if (!tab) {
+    connections[providerId] = { status: 'no-tab' };
+  } else if (!isTabUsable(tab)) {
+    connections[providerId] = { status: 'loading', tabId: tab.id };
+  } else {
+    connections[providerId] = { ...current, status: current.status === 'no-tab' ? 'loading' : current.status, tabId: tab.id };
+  }
+  broadcast({ t: 'conn', connections });
+}
+
+/** Ask the content script for a status report. */
+async function probeConnection(providerId, tabId) {
+  const provider = PROVIDER_BY_ID[providerId];
+  if (!provider) return;
+  try {
+    await deliverToTab(providerId, tabId, { action: 'CHECK_STATUS', provider: providerId });
+    const current = connections[providerId];
+    if (current.tabId === tabId && current.status !== 'ready' && current.status !== 'login') {
+      connections[providerId] = { ...current, status: 'unknown', tabId };
+      broadcast({ t: 'conn', connections });
+    }
+  } catch (error) {
+    const current = connections[providerId];
+    if (current.tabId === tabId) {
+      connections[providerId] = { ...current, status: 'error' };
+      broadcast({ t: 'conn', connections });
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Delivery — talk to the content script, re-injecting it when needed
+// ---------------------------------------------------------------------------
+
+async function deliverToTab(providerId, tabId, message) {
+  const provider = PROVIDER_BY_ID[providerId];
+  if (!provider) throw new Error(`Unknown provider ${providerId}`);
+  const send = () => chrome.tabs.sendMessage(tabId, message);
+  try {
+    return await send();
+  } catch (firstError) {
+    if (!/Receiving end does not exist/i.test(errText(firstError))) throw firstError;
+    // No listener: the tab predates install/reload. Inject the packaged script.
+    const tab = await chrome.tabs.get(tabId);
+    if (!tab?.url || providerForUrl(tab.url)?.id !== providerId || !isTabUsable(tab)) {
+      throw new Error(`${provider.name} tab is not ready (reloading or closed)`);
+    }
+    await chrome.scripting.executeScript({ target: { tabId }, files: [provider.script] });
+    await delay(200);
+    return await send();
+  }
+}
+
+/** Find (or open) the provider's tab and make sure it is ready. */
+async function ensureTab(providerId, { createIfMissing = true } = {}) {
+  const provider = PROVIDER_BY_ID[providerId];
+  if (!provider) throw new Error(`Unknown provider ${providerId}`);
+  const current = connections[providerId];
+  if (current.tabId && isTabUsable(await chrome.tabs.get(current.tabId).catch(() => null))) {
+    return current.tabId;
+  }
+  await refreshConnections();
+  const again = connections[providerId];
+  if (again.tabId && isTabUsable(await chrome.tabs.get(again.tabId).catch(() => null))) {
+    return again.tabId;
+  }
+  if (!createIfMissing) throw new Error(`No open tab for ${provider.name}`);
+  const tab = await chrome.tabs.create({ url: provider.home, active: true });
+  connections[providerId] = { status: 'loading', tabId: tab.id };
+  broadcast({ t: 'conn', connections });
+  // Wait for load + content script.
+  const ready = await waitForTabReady(providerId, tab.id, 30_000);
+  if (!ready) throw new Error(`${provider.name} tab did not finish loading`);
+  return tab.id;
+}
+
+function waitForTabReady(providerId, tabId, timeoutMs) {
+  return new Promise((resolve) => {
+    const started = Date.now();
+    const timer = setInterval(async () => {
+      if (Date.now() - started > timeoutMs) {
+        clearInterval(timer);
+        resolve(false);
+        return;
+      }
+      try {
+        const tab = await chrome.tabs.get(tabId);
+        if (!isTabUsable(tab)) return;
+        await deliverToTab(providerId, tabId, { action: 'CHECK_STATUS', provider: providerId });
+        clearInterval(timer);
+        const current = connections[providerId];
+        connections[providerId] = { ...current, status: current.loggedIn === false ? 'login' : 'unknown', tabId };
+        broadcast({ t: 'conn', connections });
+        resolve(true);
+      } catch {
+        /* keep waiting */
+      }
+    }, 700);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// sendAndWait — one prompt to one provider, resolved with the final answer
+// ---------------------------------------------------------------------------
+
+function registerWaiter(requestId, providerId, runId, stepId, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      if (waiters.get(requestId)) {
+        waiters.delete(requestId);
+        reject(Object.assign(new Error(`${nameOf(providerId)} timed out`), { delivered: true, provider: providerId }));
+      }
+    }, timeoutMs);
+    waiters.set(requestId, { requestId, providerId, runId, stepId, resolve, reject, timer, delivered: false });
+  });
+}
+
+function settleWaiter(requestId, error, payload) {
+  const waiter = waiters.get(requestId);
+  if (!waiter) return;
+  clearTimeout(waiter.timer);
+  waiters.delete(requestId);
+  if (error) waiter.reject(error);
+  else waiter.resolve(payload);
+}
+
+async function sendAndWait(providerId, text, { runId, stepId, timeoutMs = RESPONSE_TIMEOUT_MS }) {
+  const requestId = `${runId}:${stepId}:${uuid()}`;
+  const pending = registerWaiter(requestId, providerId, runId, stepId, timeoutMs);
+  pending.catch(() => {}); // avoid unhandled rejection before delivery settles
+  let tabId;
+  try {
+    tabId = await ensureTab(providerId);
+  } catch (error) {
+    settleWaiter(requestId, Object.assign(error, { delivered: false, provider: providerId }));
+    return pending;
+  }
+  const waiter = waiters.get(requestId);
+  if (!waiter) return pending; // already settled (stopped)
+  try {
+    const result = await deliverToTab(providerId, tabId, {
+      action: 'SEND_MESSAGE',
+      provider: providerId,
+      requestId,
+      workflowId: runId,
+      payload: { text },
+    });
+    if (result && typeof result === 'object' && result.ok === true) {
+      const w = waiters.get(requestId);
+      if (w) w.delivered = true;
+    } else if (result && typeof result === 'object' && result.ok === false) {
+      settleWaiter(requestId, Object.assign(new Error(result.error || `Delivery rejected by ${nameOf(providerId)}`), {
+        delivered: false, provider: providerId,
+      }));
+    } else {
+      settleWaiter(requestId, Object.assign(new Error(`No acknowledgement from ${nameOf(providerId)}`), {
+        delivered: false, provider: providerId,
+      }));
+    }
+  } catch (error) {
+    settleWaiter(requestId, Object.assign(new Error(errText(error)), { delivered: false, provider: providerId }));
+  }
+  return pending;
+}
+
+async function stopProvider(providerId, runId) {
+  const current = connections[providerId];
+  if (!current?.tabId) return;
+  try {
+    await deliverToTab(providerId, current.tabId, { action: 'STOP_GENERATION', provider: providerId, workflowId: runId });
+  } catch { /* best effort */ }
+}
+
+// ---------------------------------------------------------------------------
+// Conversations (history)
+// ---------------------------------------------------------------------------
+
+async function createConvo(fields) {
+  const convos = await loadConvos();
+  const convo = {
+    id: uuid(),
+    type: 'chat', // 'chat' | 'run'
+    title: '',
+    provider: null,
+    preset: null,
+    input: '',
+    messages: [],
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+    ...fields,
+  };
+  convos.push(convo);
+  await saveConvos(convos);
+  return convo;
+}
+
+async function updateConvo(convoId, mutate) {
+  const convos = await loadConvos();
+  const convo = convos.find((c) => c.id === convoId);
+  if (!convo) return null;
+  mutate(convo);
+  convo.updatedAt = Date.now();
+  await saveConvos(convos);
+  return convo;
+}
+
+async function deleteConvo(convoId) {
+  const convos = await loadConvos();
+  const next = convos.filter((c) => c.id !== convoId);
+  await saveConvos(next);
+  const stored = await chrome.storage.local.get('activeChat');
+  const activeChat = stored.activeChat ?? {};
+  for (const [pid, cid] of Object.entries(activeChat)) {
+    if (cid === convoId) delete activeChat[pid];
+  }
+  await chrome.storage.local.set({ activeChat });
+  return true;
+}
+
+function titleFrom(text) {
+  const clean = String(text).replace(/\s+/g, ' ').trim();
+  return clean.length > 70 ? `${clean.slice(0, 70)}…` : clean;
+}
+
+// ---------------------------------------------------------------------------
+// Runs — chat, broadcast and workflow execution
+// ---------------------------------------------------------------------------
+
+function startKeepalive() {
+  if (keepaliveTimer) return;
+  // Any extension API call resets the MV3 idle timer; ping every 20s while a
+  // run is active so long generations are not interrupted by worker idle kill.
+  keepaliveTimer = setInterval(() => {
+    try {
+      chrome.runtime.getPlatformInfo(() => {});
+    } catch { /* ignore */ }
+  }, 20_000);
+}
+
+function stopKeepalive() {
+  if (keepaliveTimer) clearInterval(keepaliveTimer);
+  keepaliveTimer = null;
+}
+
+/**
+ * Start a run. spec:
+ *  {kind:'chat', provider, text}
+ *  {kind:'broadcast', targets, text}
+ *  {kind:'workflow', presetId?, custom?, input, targets?, roles?, rounds?}
+ */
+async function startRun(spec) {
+  if (activeRun && activeRun.status === 'running') {
+    throw new Error('A run is already in progress — stop it first.');
+  }
+  const runId = uuid();
+  let run;
+
+  if (spec.kind === 'chat') {
+    const stored = await chrome.storage.local.get('activeChat');
+    const activeChat = stored.activeChat ?? {};
+    let convoId = activeChat[spec.provider];
+    const convos = await loadConvos();
+    if (!convoId || !convos.some((c) => c.id === convoId)) {
+      const convo = await createConvo({ type: 'chat', provider: spec.provider, title: titleFrom(spec.text), input: spec.text });
+      convoId = convo.id;
+      activeChat[spec.provider] = convoId;
+      await chrome.storage.local.set({ activeChat });
+    } else {
+      await updateConvo(convoId, (c) => {
+        if (!c.title) c.title = titleFrom(spec.text);
+        if (!c.input) c.input = spec.text;
+      });
+    }
+    await updateConvo(convoId, (c) => {
+      c.messages.push({ role: 'user', provider: spec.provider, text: spec.text, ts: Date.now() });
+    });
+    run = {
+      id: runId, kind: 'chat', name: 'Chat', input: spec.text, convoId,
+      steps: [{ id: 's1', label: 'Ask', provider: spec.provider, status: 'pending', output: '' }],
+      status: 'running', startedAt: Date.now(),
+    };
+  } else if (spec.kind === 'broadcast') {
+    const targets = spec.targets.filter((t) => PROVIDER_BY_ID[t]);
+    if (!targets.length) throw new Error('Select at least one provider');
+    const convo = await createConvo({
+      type: 'run', preset: 'free', title: titleFrom(spec.text), input: spec.text,
+      messages: [{ role: 'user', text: spec.text, ts: Date.now() }],
+    });
+    run = {
+      id: runId, kind: 'broadcast', name: 'Broadcast', input: spec.text, convoId: convo.id,
+      steps: targets.map((provider, i) => ({ id: `p${i + 1}`, label: 'Broadcast', provider, status: 'pending', output: '' })),
+      parallel: true, status: 'running', startedAt: Date.now(),
+    };
+  } else {
+    // workflow
+    let built;
+    if (spec.presetId) {
+      built = buildPresetRun(spec.presetId, {
+        input: spec.input,
+        targets: spec.targets,
+        roles: spec.roles,
+        rounds: spec.rounds,
+      });
+    } else if (spec.custom) {
+      const custom = normalizeCustomWorkflow(spec.custom);
+      built = { presetId: 'custom', name: custom.name, input: spec.input, steps: custom.steps };
+    } else {
+      throw new Error('No workflow specified');
+    }
+    const convo = await createConvo({
+      type: 'run', preset: built.presetId, title: titleFrom(built.input), input: built.input,
+      messages: [{ role: 'user', text: built.input, ts: Date.now() }],
+    });
+    run = {
+      id: runId, kind: 'workflow', presetId: built.presetId, name: built.name,
+      input: built.input, convoId: convo.id,
+      steps: built.steps.map((s) => ({ id: s.id, label: s.label, provider: s.provider, status: 'pending', output: '' })),
+      spec, status: 'running', startedAt: Date.now(),
+    };
+  }
+
+  await persistRun(run);
+  startKeepalive();
+  runChain = runChain.then(() => executeRun(run)).catch((e) => console.error('run failed', e));
+  return run;
+}
+
+async function executeRun(run) {
+  try {
+    if (run.parallel) {
+      await Promise.all(run.steps.map((step) => executeStep(run, step)));
+    } else {
+      for (const step of run.steps) {
+        if (run.status === 'cancelled') break;
+        await executeStep(run, step);
+      }
+    }
+    const failed = run.steps.filter((s) => s.status === 'failed').length;
+    if (run.status !== 'cancelled') {
+      run.status = failed === 0 ? 'done' : failed === run.steps.length ? 'failed' : 'partial';
+    }
+  } catch (error) {
+    console.error('executeRun error', error);
+    if (run.status === 'running') run.status = 'failed';
+    run.error = errText(error);
+  } finally {
+    run.finishedAt = Date.now();
+    await persistRun(run);
+    builtRuns.delete(run.id);
+    if (!activeRun || activeRun.status !== 'running') stopKeepalive();
+    if (run.convoId) {
+      await updateConvo(run.convoId, (c) => {
+        c.status = run.status;
+        c.runId = run.id;
+      });
+    }
+  }
+}
+
+/** Build the render context for a step from already-completed outputs. */
+function buildCtx(run, step, stepDef) {
+  const outputs = {};
+  const order = [];
+  for (const s of run.steps) {
+    if (s.status === 'done') {
+      outputs[s.id] = s.output;
+      order.push(s.id);
+    }
+  }
+  const names = Object.fromEntries(PROVIDERS.map((p) => [p.id, p.name]));
+  const ctx = { input: run.input, outputs, order, names, name: names[step.provider] ?? step.provider };
+  if (stepDef?.vars) Object.assign(ctx, stepDef.vars(ctx));
+  return ctx;
+}
+
+async function executeStep(run, step) {
+  if (run.status === 'cancelled') return;
+  let template;
+  if (run.kind === 'chat' || run.kind === 'broadcast') {
+    template = '{{input}}';
+  } else {
+    const def = findStepDef(run, step.id);
+    template = def?.tpl ?? '{{input}}';
+  }
+
+  step.status = 'running';
+  step.startedAt = Date.now();
+  await persistRun(run);
+
+  const attempts = settings.autoRetry ? 2 : 1;
+  let lastError = null;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    if (run.status === 'cancelled') {
+      step.status = 'cancelled';
+      return;
+    }
+    try {
+      const ctx = buildCtx(run, step, findStepDef(run, step.id));
+      const text = renderTemplate(template, ctx);
+      const response = await sendAndWait(step.provider, text, {
+        runId: run.id, stepId: step.id, timeoutMs: RESPONSE_TIMEOUT_MS,
+      });
+      if (isErrorPayload(response)) throw Object.assign(new Error(decodeProviderError(response, nameOf)), { delivered: true });
+      step.output = String(response);
+      step.status = 'done';
+      step.finishedAt = Date.now();
+      await persistRun(run);
+      if (run.convoId) {
+        await updateConvo(run.convoId, (c) => {
+          c.messages.push({
+            role: 'assistant', provider: step.provider, label: step.label, text: step.output, ts: Date.now(),
+          });
+        });
+      }
+      return;
+    } catch (error) {
+      lastError = error;
+      const delivered = Boolean(error.delivered);
+      const retryable = !delivered && attempt < attempts && run.status !== 'cancelled';
+      if (retryable) {
+        step.status = 'retrying';
+        await persistRun(run);
+        await delay(1500);
+        continue;
+      }
+      break;
+    }
+  }
+  step.status = run.status === 'cancelled' ? 'cancelled' : 'failed';
+  step.error = errText(lastError);
+  step.finishedAt = Date.now();
+  await persistRun(run);
+  if (run.convoId && step.status === 'failed') {
+    await updateConvo(run.convoId, (c) => {
+      c.messages.push({
+        role: 'error', provider: step.provider, label: step.label, text: step.error, ts: Date.now(),
+      });
+    });
+  }
+}
+
+/** Built step definitions per run — kept OUT of run.spec so persisted runs
+ *  never contain functions (chrome.storage cannot serialize them). */
+const builtRuns = new Map();
+
+function buildRunSteps(run) {
+  if (run.kind !== 'workflow' || !run.spec) return null;
+  const cached = builtRuns.get(run.id);
+  if (cached) return cached;
+  let built = null;
+  try {
+    const s = run.spec;
+    if (s.presetId) {
+      built = buildPresetRun(s.presetId, {
+        input: s.input, targets: s.targets, roles: s.roles, rounds: s.rounds,
+      });
+    } else if (s.custom) {
+      const custom = normalizeCustomWorkflow(s.custom);
+      built = { steps: custom.steps };
+    }
+  } catch (e) {
+    console.error('buildRunSteps', e);
+  }
+  if (built) builtRuns.set(run.id, built);
+  return built;
+}
+
+/** Locate the original step definition for template rendering. */
+function findStepDef(run, stepId) {
+  const built = buildRunSteps(run);
+  if (!built) return null;
+  return built.steps.find((st) => st.id === stepId) ?? null;
+}
+
+async function stopRun() {
+  const run = activeRun;
+  if (!run || run.status !== 'running') return false;
+  run.status = 'cancelled';
+  // Fail pending waiters first so executeStep unwinds quickly.
+  for (const [requestId, waiter] of [...waiters]) {
+    if (waiter.runId === run.id) {
+      settleWaiter(requestId, Object.assign(new Error('Cancelled'), { cancelled: true }));
+      void stopProvider(waiter.providerId, run.id);
+    }
+  }
+  for (const step of run.steps) {
+    if (step.status === 'pending' || step.status === 'running' || step.status === 'retrying') step.status = 'cancelled';
+  }
+  await persistRun(run);
+  return true;
+}
+
+async function resumeRun() {
+  const run = activeRun;
+  if (!run || (run.status !== 'interrupted' && run.status !== 'partial' && run.status !== 'failed')) {
+    throw new Error('Nothing to resume');
+  }
+  for (const step of run.steps) {
+    if (step.status === 'failed' || step.status === 'interrupted' || step.status === 'cancelled') {
+      step.status = 'pending';
+      step.error = undefined;
+    }
+  }
+  run.status = 'running';
+  run.resumedAt = Date.now();
+  await persistRun(run);
+  startKeepalive();
+  runChain = runChain.then(() => executeRun(run)).catch((e) => console.error('resume failed', e));
+  return run;
+}
+
+// ---------------------------------------------------------------------------
+// Provider actions
+// ---------------------------------------------------------------------------
+
+async function openProvider(providerId) {
+  const provider = PROVIDER_BY_ID[providerId];
+  if (!provider) throw new Error('Unknown provider');
+  const current = connections[providerId];
+  if (current.tabId) {
+    try {
+      const tab = await chrome.tabs.update(current.tabId, { active: true });
+      if (tab?.windowId !== undefined) await chrome.windows.update(tab.windowId, { focused: true });
+      await probeConnection(providerId, current.tabId);
+      return;
+    } catch {
+      connections[providerId] = { status: 'no-tab' };
+    }
+  }
+  await ensureTab(providerId);
+}
+
+async function newProviderChat(providerId) {
+  const provider = PROVIDER_BY_ID[providerId];
+  if (!provider) throw new Error('Unknown provider');
+  const stored = await chrome.storage.local.get('activeChat');
+  const activeChat = stored.activeChat ?? {};
+  delete activeChat[providerId];
+  await chrome.storage.local.set({ activeChat });
+  const tabId = await ensureTab(providerId);
+  await chrome.tabs.update(tabId, { url: provider.newChat });
+  connections[providerId] = { status: 'loading', tabId };
+  broadcast({ t: 'conn', connections });
+}
+
+// ---------------------------------------------------------------------------
+// Message routing
+// ---------------------------------------------------------------------------
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (sender.tab) {
+    handleContentMessage(message, sender).catch(() => {});
+    return false;
+  }
+  handleUiMessage(message, sender)
+    .then((result) => sendResponse({ ok: true, ...result }))
+    .catch((error) => sendResponse({ ok: false, error: errText(error) }));
+  return true; // async
+});
+
+function handleContentMessage(message, sender) {
+  switch (message.action) {
+    case 'RESPONSE_DONE': {
+      const waiter = waiters.get(message.requestId);
+      if (!waiter) return Promise.resolve();
+      if (isErrorPayload(message.payload)) {
+        settleWaiter(message.requestId, Object.assign(
+          new Error(decodeProviderError(message.payload, nameOf)),
+          { delivered: waiter.delivered, provider: waiter.providerId },
+        ));
+      } else {
+        settleWaiter(message.requestId, null, String(message.payload ?? ''));
+      }
+      return Promise.resolve();
+    }
+    case 'RESPONSE_CHUNK': {
+      const waiter = waiters.get(message.requestId);
+      if (!waiter) return Promise.resolve();
+      broadcast({
+        t: 'chunk', runId: message.workflowId, requestId: message.requestId,
+        provider: message.provider, stepId: waiter.stepId, text: String(message.payload ?? ''),
+      });
+      return Promise.resolve();
+    }
+    case 'STATUS_REPORT': {
+      const providerId = message.provider;
+      if (!connections[providerId] || !sender.tab) return Promise.resolve();
+      const loggedIn = message.payload?.loggedIn;
+      const current = connections[providerId];
+      if (current.tabId !== undefined && current.tabId !== sender.tab.id) return Promise.resolve();
+      let status = current.status;
+      if (loggedIn === true) status = 'ready';
+      else if (loggedIn === false) status = 'login';
+      else if (status === 'no-tab' || status === 'loading' || status === 'error') status = 'unknown';
+      const next = { ...current, tabId: sender.tab.id, loggedIn, status };
+      if (JSON.stringify(next) !== JSON.stringify(current)) {
+        connections[providerId] = next;
+        broadcast({ t: 'conn', connections });
+      }
+      return Promise.resolve();
+    }
+    default:
+      return Promise.resolve();
+  }
+}
+
+/** Full UI state snapshot (used by 'state' requests and the port hello). */
+async function buildState() {
+  return {
+    connections,
+    settings,
+    run: activeRun,
+    providers: PROVIDERS.map((p) => ({ id: p.id, name: p.name, color: p.color, home: p.home })),
+    presets: Object.values(PRESETS).map((p) => ({
+      id: p.id, name: p.name, icon: p.icon, description: p.description,
+      roles: p.roles ?? null, configurable: p.configurable ?? null, needsTargets: Boolean(p.needsTargets),
+    })),
+    defaults: DEFAULT_ROLES,
+    customWorkflows: (await chrome.storage.local.get('customWorkflows')).customWorkflows ?? [],
+  };
+}
+
+async function handleUiMessage(message) {
+  await initialized;
+  switch (message.t) {
+    case 'state':
+      return buildState();
+
+    case 'send': {
+      if (!message.text || !String(message.text).trim()) throw new Error('Empty prompt');
+      if (!settings.enabled[message.provider]) throw new Error(`${nameOf(message.provider)} is disabled in settings`);
+      const run = await startRun({ kind: 'chat', provider: message.provider, text: String(message.text) });
+      return { run };
+    }
+
+    case 'broadcast': {
+      const targets = (message.targets ?? []).filter((t) => settings.enabled[t]);
+      if (!String(message.text ?? '').trim()) throw new Error('Empty prompt');
+      const run = await startRun({ kind: 'broadcast', targets, text: String(message.text) });
+      return { run };
+    }
+
+    case 'run': {
+      if (!String(message.input ?? '').trim()) throw new Error('Empty input');
+      const run = await startRun({
+        kind: 'workflow',
+        presetId: message.presetId,
+        custom: message.custom,
+        input: String(message.input),
+        targets: message.targets,
+        roles: message.roles,
+        rounds: message.rounds,
+      });
+      return { run };
+    }
+
+    case 'stop':
+      return { stopped: await stopRun() };
+
+    case 'resume':
+      return { run: await resumeRun() };
+
+    case 'open':
+      await openProvider(message.provider);
+      return {};
+
+    case 'newChat':
+      await newProviderChat(message.provider);
+      return {};
+
+    case 'search': {
+      const results = await searchHistory(message.q ?? '', message);
+      return { results };
+    }
+
+    case 'convos': {
+      const convos = await loadConvos();
+      return {
+        convos: convos
+          .map((c) => ({
+            id: c.id, type: c.type, title: c.title, provider: c.provider, preset: c.preset,
+            status: c.status, updatedAt: c.updatedAt, createdAt: c.createdAt,
+            messageCount: c.messages?.length ?? 0,
+          }))
+          .sort((a, b) => b.updatedAt - a.updatedAt),
+      };
+    }
+
+    case 'convo': {
+      const convos = await loadConvos();
+      const convo = convos.find((c) => c.id === message.id);
+      if (!convo) throw new Error('Conversation not found');
+      return { convo };
+    }
+
+    case 'activeConvo': {
+      const stored = await chrome.storage.local.get('activeChat');
+      const convoId = (stored.activeChat ?? {})[message.provider];
+      if (!convoId) return { convo: null };
+      const convos = await loadConvos();
+      return { convo: convos.find((c) => c.id === convoId) ?? null };
+    }
+
+    case 'deleteConvo':
+      await deleteConvo(message.id);
+      return {};
+
+    case 'setSettings': {
+      const next = await saveSettings(message.patch ?? {});
+      broadcast({ t: 'settings', settings: next });
+      return { settings: next };
+    }
+
+    case 'export': {
+      const convos = await loadConvos();
+      const customWorkflows = (await chrome.storage.local.get('customWorkflows')).customWorkflows ?? [];
+      return { data: { version: 1, exportedAt: Date.now(), settings, convos, customWorkflows } };
+    }
+
+    case 'import': {
+      const data = message.data ?? {};
+      if (!Array.isArray(data.convos)) throw new Error('Invalid import file');
+      await saveConvos(data.convos);
+      if (Array.isArray(data.customWorkflows)) {
+        await chrome.storage.local.set({ customWorkflows: data.customWorkflows });
+      }
+      if (data.settings) await saveSettings(data.settings);
+      return { imported: data.convos.length };
+    }
+
+    case 'saveCustomWorkflow': {
+      const custom = normalizeCustomWorkflow(message.workflow);
+      const stored = await chrome.storage.local.get('customWorkflows');
+      const list = stored.customWorkflows ?? [];
+      const id = message.workflow.id ?? uuid();
+      const idx = list.findIndex((w) => w.id === id);
+      const record = { ...custom, id, updatedAt: Date.now() };
+      if (idx >= 0) list[idx] = record;
+      else list.push(record);
+      await chrome.storage.local.set({ customWorkflows: list });
+      return { workflow: record };
+    }
+
+    case 'deleteCustomWorkflow': {
+      const stored = await chrome.storage.local.get('customWorkflows');
+      const list = (stored.customWorkflows ?? []).filter((w) => w.id !== message.id);
+      await chrome.storage.local.set({ customWorkflows: list });
+      return {};
+    }
+
+    case 'clearHistory':
+      await saveConvos([]);
+      await chrome.storage.local.set({ activeChat: {} });
+      return {};
+
+    default:
+      throw new Error(`Unknown message: ${message.t}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// UI ports — live state pushes
+// ---------------------------------------------------------------------------
+
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.name !== UI_PORT) return;
+  uiPorts.add(port);
+  port.onDisconnect.addListener(() => uiPorts.delete(port));
+  port.onMessage.addListener(() => {});
+  void (async () => {
+    try {
+      const state = await buildState();
+      const convos = await loadConvos();
+      port.postMessage({
+        t: 'hello',
+        ...state,
+        recent: convos
+          .sort((a, b) => b.updatedAt - a.updatedAt)
+          .slice(0, 30)
+          .map((c) => ({
+            id: c.id, type: c.type, title: c.title, provider: c.provider, preset: c.preset,
+            status: c.status, updatedAt: c.updatedAt, messageCount: c.messages?.length ?? 0,
+          })),
+      });
+    } catch { /* port closed */ }
+  })();
+});
+
+// ---------------------------------------------------------------------------
+// Tab tracking
+// ---------------------------------------------------------------------------
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  const owner = PROVIDERS.find((p) => connections[p.id].tabId === tabId);
+  if (changeInfo.status === 'loading' && owner) {
+    connections[owner.id] = { status: 'loading', tabId };
+    broadcast({ t: 'conn', connections });
+    // Reject waiters bound to the navigating provider tab.
+    for (const [requestId, waiter] of [...waiters]) {
+      if (waiter.providerId === owner.id) {
+        settleWaiter(requestId, Object.assign(new Error(`${nameOf(waiter.providerId)} tab reloaded`), {
+          delivered: true, provider: waiter.providerId,
+        }));
+      }
+    }
+  }
+  const provider = providerForUrl(changeInfo.url ?? tab.url);
+  if (provider && changeInfo.status === 'complete') {
+    const current = connections[provider.id];
+    if (current.tabId === tabId || current.tabId === undefined) {
+      connections[provider.id] = { ...current, tabId, status: 'unknown' };
+      broadcast({ t: 'conn', connections });
+      void probeConnection(provider.id, tabId);
+    }
+  }
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  let changed = false;
+  for (const p of PROVIDERS) {
+    if (connections[p.id].tabId === tabId) {
+      connections[p.id] = { status: 'no-tab' };
+      changed = true;
+    }
+  }
+  if (changed) broadcast({ t: 'conn', connections });
+  for (const [requestId, waiter] of [...waiters]) {
+    const c = connections[waiter.providerId];
+    if (!c?.tabId) {
+      settleWaiter(requestId, Object.assign(new Error(`${nameOf(waiter.providerId)} tab closed`), {
+        delivered: true, provider: waiter.providerId,
+      }));
+    }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Toolbar action — side panel or dashboard tab (user's choice)
+// ---------------------------------------------------------------------------
+
+chrome.action.onClicked.addListener(async (tab) => {
+  try {
+    await initialized;
+    if (settings.actionBehavior === 'tab') {
+      await chrome.tabs.create({ url: chrome.runtime.getURL('ui/app.html?view=dashboard') });
+      return;
+    }
+    if (tab?.id !== undefined) {
+      await chrome.sidePanel.open({ tabId: tab.id });
+    } else {
+      await chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
+    }
+  } catch (error) {
+    console.warn('sidePanel.open failed, falling back', error);
+    try {
+      await chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
+    } catch { /* ignore */ }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Lifecycle
+// ---------------------------------------------------------------------------
+
+chrome.runtime.onInstalled.addListener(() => {
+  void refreshConnections();
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  void refreshConnections();
+});
+
+// First SW start of the session: load settings, detect interrupted runs,
+// scan open provider tabs.
+initialized = (async () => {
+  await loadSettings();
+  await loadActiveRun();
+  await refreshConnections();
+})().catch((error) => {
+  console.error('background init failed', error);
+});
