@@ -249,7 +249,7 @@ function railStateLabel(id) {
   if (c.status === 'ready') return 'ready';
   if (c.status === 'login') return 'log in';
   if (c.status === 'error') return 'error';
-  return '…';
+  return 'open';
 }
 
 document.getElementById('btn-open-all')?.addEventListener('click', async () => {
@@ -390,10 +390,20 @@ async function mountChatView(el, s, { req: rq, toast: to, onState: on }) {
     chatMessagesKey = key;
 
     if (!convo || convo.messages.length === 0) {
+      const c = s.connections[provider];
+      const statusHint = !c || c.status === 'no-tab'
+        ? 'Open it from the rail (or just send — the tab will open automatically).'
+        : c.status === 'login'
+          ? `Log in to ${providerName(provider)} in the opened tab, then send.`
+          : c.status === 'loading'
+            ? 'Waiting for the provider tab to finish loading…'
+            : c.status === 'error'
+              ? 'The provider tab needs a reload to re-attach the extension.'
+              : 'Select multiple providers above to broadcast the same prompt and compare answers side by side.';
       scrollEl.innerHTML = `<div class="chat-empty">
         <div class="big">◈</div>
         <p>Ask <b>${esc(providerName(provider))}</b> anything.</p>
-        <p class="dim">Select multiple providers to broadcast the same prompt and compare answers side by side.</p>
+        <p class="dim">${esc(statusHint)}</p>
       </div>`;
       return;
     }

@@ -21,6 +21,11 @@ export const PROVIDERS = [
     home: 'https://chatgpt.com/',
     newChat: 'https://chatgpt.com/',
     script: 'content/chatgpt.js',
+    selectors: {
+      input: ['#prompt-textarea', '.ProseMirror[contenteditable="true"][data-composer-markdown]'],
+      response: ['[data-message-author-role="assistant"]', '[data-testid="assistant-message"]', '[data-testid^="conversation-turn-"]'],
+      stop: ['button[data-testid="stop-button"]', '[data-testid="composer-stop-button"]', 'button[aria-label*="Stop" i]'],
+    },
   },
   {
     id: 'claude',
@@ -30,6 +35,11 @@ export const PROVIDERS = [
     home: 'https://claude.ai/',
     newChat: 'https://claude.ai/new',
     script: 'content/claude.js',
+    selectors: {
+      input: ['.ProseMirror[contenteditable="true"]', 'div[contenteditable="true"].ProseMirror'],
+      response: ['[data-testid="assistant-message"] [data-transcript-engine-root]', '[data-testid="assistant-message"] [data-perf-reply-text]', '.font-claude-response', '.font-claude-message'],
+      stop: ['button[aria-label="Stop response"]', 'button[aria-label*="Stop" i]'],
+    },
   },
   {
     id: 'gemini',
@@ -39,6 +49,11 @@ export const PROVIDERS = [
     home: 'https://gemini.google.com/app',
     newChat: 'https://gemini.google.com/app',
     script: 'content/gemini.js',
+    selectors: {
+      input: ['.ql-editor'],
+      response: ['.model-response-text .markdown', '.model-response-text', 'model-response .markdown', 'model-response message-content', '.response-content .markdown'],
+      stop: ['button[aria-label="Stop response"]', 'button[mattooltip="Stop response"]', 'button[aria-label*="Stop" i]'],
+    },
   },
   {
     id: 'grok',
@@ -48,6 +63,11 @@ export const PROVIDERS = [
     home: 'https://grok.com/',
     newChat: 'https://grok.com/',
     script: 'content/grok.js',
+    selectors: {
+      input: ['.tiptap', '.ProseMirror', 'textarea'],
+      response: ['[data-testid="assistant-message"]', '.response-content-markdown', '.message-bubble.assistant'],
+      stop: ['button[aria-label="Stop generating"]', 'button[aria-label*="Stop" i]'],
+    },
   },
   {
     id: 'deepseek',
@@ -57,6 +77,11 @@ export const PROVIDERS = [
     home: 'https://chat.deepseek.com/',
     newChat: 'https://chat.deepseek.com/',
     script: 'content/deepseek.js',
+    selectors: {
+      input: ['textarea.ds-scroll-area', 'textarea[class*="ds-"]', 'textarea'],
+      response: ['[data-role="assistant"] .ds-markdown', '[class*="assistant"] .ds-markdown', '.ds-markdown'],
+      stop: ['button[aria-label="Stop generating"]', 'button[aria-label*="stop" i]'],
+    },
   },
   {
     id: 'kimi',
@@ -66,6 +91,11 @@ export const PROVIDERS = [
     home: 'https://www.kimi.com/',
     newChat: 'https://www.kimi.com/',
     script: 'content/kimi.js',
+    selectors: {
+      input: ['.chat-input-editor', 'div[contenteditable="true"][role="textbox"]', 'textarea'],
+      response: ['[data-role="assistant"]', '[class*="msg-content"]', '[class*="message-content"]'],
+      stop: ['button[aria-label*="Stop" i]', 'div[role="button"][aria-label*="Stop" i]'],
+    },
   },
   {
     id: 'qwen',
@@ -75,6 +105,11 @@ export const PROVIDERS = [
     home: 'https://chat.qwen.ai/',
     newChat: 'https://chat.qwen.ai/',
     script: 'content/qwen.js',
+    selectors: {
+      input: ['textarea[placeholder*="Qwen"]', 'textarea'],
+      response: ['[data-testid="message-content"]', '[class*="message-content"]', '.markdown-body'],
+      stop: ['button[aria-label*="Stop" i]', 'button[class*="stop" i]'],
+    },
   },
   {
     id: 'perplexity',
@@ -84,6 +119,11 @@ export const PROVIDERS = [
     home: 'https://www.perplexity.ai/',
     newChat: 'https://www.perplexity.ai/',
     script: 'content/perplexity.js',
+    selectors: {
+      input: ['textarea[placeholder*="Ask"]', 'textarea'],
+      response: ['[data-testid="markdown"]', '.answer-content .prose', '.prose'],
+      stop: ['button[aria-label*="Stop" i]'],
+    },
   },
   {
     id: 'copilot',
@@ -93,6 +133,11 @@ export const PROVIDERS = [
     home: 'https://copilot.microsoft.com/',
     newChat: 'https://copilot.microsoft.com/',
     script: 'content/copilot.js',
+    selectors: {
+      input: ['textarea', 'div[contenteditable="true"][role="textbox"]'],
+      response: ['[data-content="ai-message"]', '.response-message-content', '.ac-textBlock'],
+      stop: ['button[aria-label*="Stop" i]'],
+    },
   },
   {
     id: 'mistral',
@@ -102,6 +147,11 @@ export const PROVIDERS = [
     home: 'https://chat.mistral.ai/',
     newChat: 'https://chat.mistral.ai/',
     script: 'content/mistral.js',
+    selectors: {
+      input: ['textarea', '.ProseMirror[contenteditable="true"]'],
+      response: ['[data-testid="message"]', '[class*="message-content"]', '.markdown-container'],
+      stop: ['button[aria-label*="Stop" i]'],
+    },
   },
 ];
 
