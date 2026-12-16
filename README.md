@@ -75,8 +75,9 @@ tests/                   Node test suite incl. a mocked end-to-end run
 - **Hard-navigation recovery:** some providers switch to the conversation URL
   with a real page load after the first send, destroying the content script's
   in-flight request. The worker notices the navigation, waits for the new
-  document, and collects the finished answer straight from the page DOM
-  (busy-indicator + response-element polling with a stability window).
+  document, and collects the finished answer straight from the page DOM —
+  decided purely from page state (new response text present + provider
+  idle), never from elapsed-time windows.
 - **Unconfirmed-send recovery:** if a provider accepts the prompt but the
   page never confirms it, the worker checks the composer — a stuck draft
   triggers an automatic re-send, while a submitted prompt is watched on the

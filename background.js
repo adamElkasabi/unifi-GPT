@@ -485,7 +485,18 @@ async function sendAndWait(providerId, text, { runId, stepId, serial = false, ti
       try {
         await deliverToTab(providerId, tabId, { action: 'STOP_GENERATION', provider: providerId });
       } catch { /* best effort */ }
-      await delay(1500);
+      // Wait for the provider to actually go idle (page state — no fixed
+      // delay) before re-delivering, bounded only by the waiter's liveness.
+      const selectors = PROVIDER_BY_ID[providerId]?.selectors;
+      if (selectors) {
+        for (;;) {
+          if (!waiters.has(requestId)) return pending;
+          let snap = null;
+          try { snap = await readProviderDom(tabId, selectors); } catch { /* tab busy */ }
+          if (snap && !snap.busy) break;
+          await delay(300);
+        }
+      }
       result = await deliverToTab(providerId, tabId, sendPayload);
     }
     if (result && typeof result === 'object' && result.ok === true) {
@@ -530,8 +541,7 @@ async function stopProvider(providerId, runId) {
 // ---------------------------------------------------------------------------
 
 const RECOVERY_POLL_MS = 1500;
-const RECOVERY_LOST_PROMPT_MS = 20_000;
-const RECOVERY_GIVEUP_MS = 120_000;
+
 const LIVE_STREAM_MS = 1000;
 
 /** Read busy/response/composer state from a provider page (no content script
@@ -612,9 +622,10 @@ function startNavigationRecovery(waiter, tabId) {
   };
 
   (async () => {
-    // 1. Wait for the provider tab to finish its navigation (max 30s).
-    const deadline = Date.now() + 30_000;
-    while (Date.now() < deadline) {
+    // 1. Wait for the provider tab to finish its navigation. Exit conditions
+    //    are states only (tab complete / waiter settled by onRemoved or its
+    //    own timeout) — there is no clock in this loop.
+    for (;;) {
       if (!waiters.has(requestId)) return;
       const tab = await chrome.tabs.get(tabId).catch(() => null);
       if (tab && isTabUsable(tab) && tab.status === 'complete') break;
@@ -639,9 +650,10 @@ function startNavigationRecovery(waiter, tabId) {
       return;
     }
 
-    const startedAt = Date.now();
+    const promptCore = (waiter.promptText ?? '').trim().slice(0, 80);
     let sawNewText = false;
     let sawBusy = false;
+    let sawSentEvidence = Boolean(promptCore && (baseline.lastUserMessage ?? '').includes(promptCore));
     let lastText = null;
 
     const poll = setInterval(async () => {
@@ -657,34 +669,24 @@ function startNavigationRecovery(waiter, tabId) {
       const candidate = (snap.text ?? '').trim();
       if (candidate && candidate !== (baseline.text ?? '').trim()) sawNewText = true;
       if (candidate !== lastText) lastText = candidate;
+      if (promptCore && (snap.lastUserMessage ?? '').includes(promptCore)) sawSentEvidence = true;
 
-      const elapsed = Date.now() - startedAt;
-
-      // 2a. The navigation happened before the prompt was actually submitted:
-      //     the composer still holds our text → safe to retry the send.
-      if (!sawBusy && !sawNewText && elapsed > RECOVERY_LOST_PROMPT_MS) {
-        const prompt = (waiter.promptText ?? '').trim().slice(0, 120);
-        const draftStillThere = prompt && (snap.inputText ?? '').includes(prompt.slice(0, 80));
-        if (draftStillThere) {
-          clearInterval(poll);
-          settleWaiter(requestId, Object.assign(
-            new Error(`${nameOf(providerId)} reloaded before the prompt was sent`),
-            { delivered: false, provider: providerId },
-          ));
-          return;
-        }
-      }
-
-      // 2b. Nothing ever happened after the reload → give up early (the
-      //     original 10-minute timeout still backs everything up).
-      if (!sawBusy && !sawNewText && elapsed > RECOVERY_GIVEUP_MS) {
+      // 2a. Page state says the prompt never left the composer: the draft is
+      //     still there, nothing is generating, no new answer appeared, and
+      //     the page's user messages do NOT contain our prompt → safe to
+      //     retry. Decided from this snapshot alone — no clocks, no counters.
+      if (!sawBusy && !sawNewText && !sawSentEvidence
+          && promptCore && (snap.inputText ?? '').includes(promptCore)) {
         clearInterval(poll);
-        giveUp(`Response lost after ${nameOf(providerId)} reloaded`, true);
+        settleWaiter(requestId, Object.assign(
+          new Error(`${nameOf(providerId)} reloaded before the prompt was sent`),
+          { delivered: false, provider: providerId },
+        ));
         return;
       }
 
-      // 2c. New text is on the page and the provider's busy/stop indicator
-      //     is gone → the answer is complete (pure state, never a timer).
+      // 2b. New text is on the page and the provider's busy/stop indicator
+      //     is gone → the answer is complete (pure state).
       if (sawNewText && !snap.busy && lastText) {
         clearInterval(poll);
         settleWaiter(requestId, null, lastText);
@@ -786,7 +788,6 @@ function startSendRecovery(waiter, tabId) {
       return;
     }
 
-    const startedAt = Date.now();
     const baselineText = (baseline.text ?? '').trim();
     const promptCore = (waiter.promptText ?? '').trim().slice(0, 80);
     let sawNewText = false;
@@ -794,7 +795,6 @@ function startSendRecovery(waiter, tabId) {
     // went through. Never auto-re-send after that (that is how Grok ended up
     // answering the same prompt twice).
     let sawSentEvidence = Boolean(promptCore && (baseline.lastUserMessage ?? '').includes(promptCore));
-    let draftHits = 0;
     let lastText = baselineText;
 
     const poll = setInterval(async () => {
@@ -809,27 +809,23 @@ function startSendRecovery(waiter, tabId) {
       const candidate = (snap.text ?? '').trim();
       if (candidate && candidate !== baselineText) sawNewText = true;
       if (candidate !== lastText) lastText = candidate;
-      const elapsed = Date.now() - startedAt;
 
       if (promptCore && (snap.lastUserMessage ?? '').includes(promptCore)) {
         sawSentEvidence = true;
       }
 
-      // (b) Draft still in the composer — but only after repeated, consistent
-      //     sightings with no busy signal and no submission evidence.
-      if (!sawNewText && !sawSentEvidence && !snap.busy && elapsed >= 3000
+      // (b) The prompt is still in the composer while nothing is generating,
+      //     no answer appeared, and the page's user messages do not contain
+      //     our prompt → the send genuinely failed → retryable. Decided from
+      //     this snapshot alone — no clocks, no hit counters.
+      if (!sawNewText && !sawSentEvidence && !snap.busy
           && promptCore && (snap.inputText ?? '').includes(promptCore)) {
-        draftHits += 1;
-        if (draftHits >= 2) {
-          clearInterval(poll);
-          settleWaiter(requestId, Object.assign(
-            new Error(`${nameOf(providerId)} did not submit the prompt — it is still in the composer`),
-            { delivered: false, provider: providerId },
-          ));
-          return;
-        }
-      } else {
-        draftHits = 0;
+        clearInterval(poll);
+        settleWaiter(requestId, Object.assign(
+          new Error(`${nameOf(providerId)} did not submit the prompt — it is still in the composer`),
+          { delivered: false, provider: providerId },
+        ));
+        return;
       }
 
       // (a) New answer text is on the page and the provider is idle
@@ -840,12 +836,8 @@ function startSendRecovery(waiter, tabId) {
         return;
       }
 
-      // Nothing at all happened → give up (the 10-minute waiter timeout
-      // still backs everything up).
-      if (elapsed > RECOVERY_GIVEUP_MS) {
-        clearInterval(poll);
-        giveUp(`Response never arrived after ${nameOf(providerId)} accepted the prompt`, true);
-      }
+      // No give-up clock here: if nothing ever happens, the waiter's own
+      // request timeout settles the step (the only bound left).
     }, RECOVERY_POLL_MS);
     waiter.poll = poll;
   })().catch((error) => {
