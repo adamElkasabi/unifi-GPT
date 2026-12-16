@@ -762,7 +762,7 @@ test('regression: an unconfirmed send the provider already accepted is never re-
   assert.equal(stored.get('activeRun').steps[0].output, 'Grok answered exactly once');
 });
 
-test('background: live stream detects completion when RESPONSE_DONE never comes', { timeout: 15000 }, async () => {
+test('background: live stream finishes when the provider goes idle — never on a timer', { timeout: 25000 }, async () => {
   await import('../background.js');
   domState = { busy: false, text: '', inputText: '', loggedOut: false, hasComposer: true };
 
@@ -773,15 +773,24 @@ test('background: live stream detects completion when RESPONSE_DONE never comes'
   )));
 
   await sleep(1500); // let the live poll capture its baseline
-  domState = { busy: false, text: 'Typed and finished', inputText: '', loggedOut: false, hasComposer: true };
 
-  // No RESPONSE_DONE is ever sent — the DOM watcher must settle on its own
-  // once the text stops changing while the provider is idle.
+  // Generation running: text sits still on screen but the provider is
+  // still busy. Far longer than any stability window a timer would use —
+  // the step must NOT finish while the provider is generating.
+  domState = { busy: true, text: 'Typed so far', inputText: '', loggedOut: false, hasComposer: true };
+  await sleep(7000);
+  let a = stored.get('activeRun');
+  assert.equal(a.status, 'running', 'a busy provider must never be finished by a timer');
+  assert.equal(a.steps[0].status, 'running');
+
+  // Provider goes idle → finish immediately (state transition, no
+  // RESPONSE_DONE involved).
+  domState = { busy: false, text: 'Typed and finished', inputText: '', loggedOut: false, hasComposer: true };
   assert.ok(await waitFor(() => {
-    const a = stored.get('activeRun');
+    a = stored.get('activeRun');
     return a && a.id === run.id && a.status === 'done';
-  }, 12000), 'run should finish via live-stream completion detection');
-  assert.equal(stored.get('activeRun').steps[0].output, 'Typed and finished');
+  }, 5000), 'run should finish the moment the provider goes idle');
+  assert.equal(a.steps[0].output, 'Typed and finished');
 });
 
 test('background: stopping a run keeps the partial response', { timeout: 15000 }, async () => {
@@ -881,8 +890,13 @@ test('regression: a retry attaches to a prompt already on the page instead of re
   ).length;
   assert.equal(sendsAfterRetry, 2, 'attempt 2 must attach to the on-page prompt, not re-send it');
 
-  // The answer appears on the page → the live stream picks it up and
-  // finishes the step without any content-script event.
+  // The answer appears while the provider is still generating…
+  domState = {
+    busy: true, text: 'Attached answer', inputText: '', lastUserMessage: 'already on the page',
+    loggedOut: false, hasComposer: true,
+  };
+  await sleep(1600); // live stream observes the busy state
+  // …then the provider goes idle → finish, no content-script event involved.
   domState = {
     busy: false, text: 'Attached answer', inputText: '', lastUserMessage: 'already on the page',
     loggedOut: false, hasComposer: true,
@@ -890,6 +904,6 @@ test('regression: a retry attaches to a prompt already on the page instead of re
   assert.ok(await waitFor(() => {
     const a = stored.get('activeRun');
     return a && a.id === run.id && a.status === 'done';
-  }, 15000), 'the attached run should finish');
+  }, 8000), 'the attached run should finish');
   assert.equal(stored.get('activeRun').steps[0].output, 'Attached answer');
 });

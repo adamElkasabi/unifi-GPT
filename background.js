@@ -530,11 +530,9 @@ async function stopProvider(providerId, runId) {
 // ---------------------------------------------------------------------------
 
 const RECOVERY_POLL_MS = 1500;
-const RECOVERY_STABLE_MS = 3000;
 const RECOVERY_LOST_PROMPT_MS = 20_000;
 const RECOVERY_GIVEUP_MS = 120_000;
 const LIVE_STREAM_MS = 1000;
-const LIVE_DONE_MS = 6000;
 
 /** Read busy/response/composer state from a provider page (no content script
  *  needed — a plain injected function with per-provider selectors). */
@@ -645,7 +643,6 @@ function startNavigationRecovery(waiter, tabId) {
     let sawNewText = false;
     let sawBusy = false;
     let lastText = null;
-    let lastChange = Date.now();
 
     const poll = setInterval(async () => {
       if (!waiters.has(requestId)) { clearInterval(poll); return; }
@@ -659,10 +656,7 @@ function startNavigationRecovery(waiter, tabId) {
       if (snap.busy) sawBusy = true;
       const candidate = (snap.text ?? '').trim();
       if (candidate && candidate !== (baseline.text ?? '').trim()) sawNewText = true;
-      if (candidate !== lastText) {
-        lastText = candidate;
-        lastChange = Date.now();
-      }
+      if (candidate !== lastText) lastText = candidate;
 
       const elapsed = Date.now() - startedAt;
 
@@ -689,9 +683,9 @@ function startNavigationRecovery(waiter, tabId) {
         return;
       }
 
-      // 2c. New text finished streaming (no busy signal, stable for a few
-      //     seconds) → resolve the waiter with the recovered answer.
-      if (sawNewText && !snap.busy && lastText && Date.now() - lastChange >= RECOVERY_STABLE_MS) {
+      // 2c. New text is on the page and the provider's busy/stop indicator
+      //     is gone → the answer is complete (pure state, never a timer).
+      if (sawNewText && !snap.busy && lastText) {
         clearInterval(poll);
         settleWaiter(requestId, null, lastText);
       }
@@ -716,8 +710,7 @@ function startLiveStream(waiter, tabId) {
   let baseline = null;
   let lastText = null;
   let lastSent = null;
-  let lastChange = Date.now();
-  let sawChange = false;
+  let sawBusy = false;
   let inFlight = false;
   const poll = setInterval(async () => {
     if (inFlight) return;
@@ -732,14 +725,10 @@ function startLiveStream(waiter, tabId) {
         baseline = text;
         lastText = text;
         lastSent = text;
-        lastChange = Date.now();
         return;
       }
-      if (text !== lastText) {
-        lastText = text;
-        lastChange = Date.now();
-      }
-      if (text && text !== baseline) sawChange = true;
+      if (text !== lastText) lastText = text;
+      if (snap.busy) sawBusy = true;
       if (text && text !== lastSent) {
         lastSent = text;
         broadcast({
@@ -747,12 +736,12 @@ function startLiveStream(waiter, tabId) {
           provider: providerId, stepId: waiter.stepId, text,
         });
       }
-      // Finish detection: the answer stopped changing while the provider is
-      // idle → treat it as complete even when the content script never
-      // reports RESPONSE_DONE (its tracking can die after hard navigations
-      // or an unconfirmed send).
-      if (sawChange && lastText && !snap.busy
-          && Date.now() - lastChange >= LIVE_DONE_MS) {
+      // Finish detection — STATE based, never a timer: once the provider
+      // was observed generating (busy/stop indicator visible), the moment
+      // it goes idle with text on screen the answer is complete. A paused
+      // stream stays unfinished for as long as the provider is still
+      // generating. Covers dead content-script RESPONSE_DONE tracking.
+      if (sawBusy && !snap.busy && lastText) {
         clearInterval(poll);
         settleWaiter(requestId, null, lastText);
       }
@@ -807,7 +796,6 @@ function startSendRecovery(waiter, tabId) {
     let sawSentEvidence = Boolean(promptCore && (baseline.lastUserMessage ?? '').includes(promptCore));
     let draftHits = 0;
     let lastText = baselineText;
-    let lastChange = Date.now();
 
     const poll = setInterval(async () => {
       if (!waiters.has(requestId)) { clearInterval(poll); return; }
@@ -820,10 +808,7 @@ function startSendRecovery(waiter, tabId) {
 
       const candidate = (snap.text ?? '').trim();
       if (candidate && candidate !== baselineText) sawNewText = true;
-      if (candidate !== lastText) {
-        lastText = candidate;
-        lastChange = Date.now();
-      }
+      if (candidate !== lastText) lastText = candidate;
       const elapsed = Date.now() - startedAt;
 
       if (promptCore && (snap.lastUserMessage ?? '').includes(promptCore)) {
@@ -847,9 +832,9 @@ function startSendRecovery(waiter, tabId) {
         draftHits = 0;
       }
 
-      // (a) New answer text arrived and finished settling → resolve.
-      if (sawNewText && !snap.busy && lastText
-          && Date.now() - lastChange >= RECOVERY_STABLE_MS) {
+      // (a) New answer text is on the page and the provider is idle
+      //     (busy/stop indicator gone) → complete. Pure state, no timer.
+      if (sawNewText && !snap.busy && lastText) {
         clearInterval(poll);
         settleWaiter(requestId, null, lastText);
         return;

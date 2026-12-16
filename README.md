@@ -83,9 +83,12 @@ tests/                   Node test suite incl. a mocked end-to-end run
   page until the answer settles.
 - **Live streaming with finish detection:** while a step waits for the
   answer, the worker mirrors the provider's response area into the run
-  panel every second — answers appear as they type, and a response area
-  that stops changing while the provider is idle completes the step even
-  if the content script's own completion event never arrives.
+  panel every second — answers appear as they type, and the step
+  completes the moment the provider's busy/stop indicator disappears.
+  Completion is decided purely from that page state, never from a
+  stability timer, so a paused stream stays unfinished while the
+  provider is still generating — even if the content script's own
+  completion event never arrives.
 - **Stops keep the partial answer:** cancelling a run preserves whatever
   the provider has rendered so far (in the run panel *and* history) and
   sends a real stop to the page; a composer stuck on
