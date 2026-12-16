@@ -75,15 +75,28 @@ tests/                   Node test suite incl. a mocked end-to-end run
 - **Hard-navigation recovery:** some providers switch to the conversation URL
   with a real page load after the first send, destroying the content script's
   in-flight request. The worker notices the navigation, waits for the new
-  document, and collects the finished answer straight from the page DOM
-  (busy-indicator + response-element polling with a stability window).
+  document, and collects the finished answer straight from the page DOM —
+  decided purely from page state (new response text present + provider
+  idle), never from elapsed-time windows.
 - **Unconfirmed-send recovery:** if a provider accepts the prompt but the
   page never confirms it, the worker checks the composer — a stuck draft
   triggers an automatic re-send, while a submitted prompt is watched on the
   page until the answer settles.
-- **Live streaming:** while a step waits for the answer, the worker mirrors
-  the provider's response area into the run panel every second — answers
-  appear as they type instead of all at once when the provider finishes.
+- **Live streaming with finish detection:** while a step waits for the
+  answer, the worker mirrors the provider's response area into the run
+  panel every second — answers appear as they type, and the step
+  completes the moment the provider's busy/stop indicator disappears.
+  Completion is decided purely from that page state, never from a
+  stability timer, so a paused stream stays unfinished while the
+  provider is still generating — even if the content script's own
+  completion event never arrives.
+- **Stops keep the partial answer:** cancelling a run preserves whatever
+  the provider has rendered so far (in the run panel *and* history) and
+  sends a real stop to the page; a composer stuck on
+  "response in progress" is cleared automatically before the next send.
+- **Retries attach, never duplicate:** if a retry finds its prompt
+  already sitting on the page, it waits for that answer instead of
+  sending the prompt a second time.
 - **Sends never steal focus:** prompts are dispatched to provider tabs in
   the background, newly opened provider tabs do not activate, and they are
   collected into a single collapsed **Unifi GPT** tab group so the tab
