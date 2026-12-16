@@ -17,6 +17,10 @@ const listeners = {
 };
 
 const sentToTabs = []; // {tabId, message}
+// Scripted SEND_MESSAGE acks: each entry overrides the default {ok:true}
+// once (shift), letting tests simulate rejections such as the raw
+// i18n error.response_in_progress the content script can throw.
+const sendAckQueue = [];
 const stored = new Map();
 
 const fakeTabs = [
@@ -65,7 +69,10 @@ const chromeMock = {
     sendMessage: (tabId, message) => {
       sentToTabs.push({ tabId, message });
       if (message.action === 'CHECK_STATUS') return Promise.resolve({ ok: true });
-      if (message.action === 'SEND_MESSAGE') return Promise.resolve({ ok: true });
+      if (message.action === 'SEND_MESSAGE') {
+        if (sendAckQueue.length) return Promise.resolve(sendAckQueue.shift());
+        return Promise.resolve({ ok: true });
+      }
       if (message.action === 'STOP_GENERATION') return Promise.resolve({ ok: true });
       return Promise.resolve({ ok: true });
     },
@@ -753,4 +760,136 @@ test('regression: an unconfirmed send the provider already accepted is never re-
     return a && a.id === run.id && a.status === 'done';
   }, 10000), 'run should finish with the single answer');
   assert.equal(stored.get('activeRun').steps[0].output, 'Grok answered exactly once');
+});
+
+test('background: live stream detects completion when RESPONSE_DONE never comes', { timeout: 15000 }, async () => {
+  await import('../background.js');
+  domState = { busy: false, text: '', inputText: '', loggedOut: false, hasComposer: true };
+
+  const res = await uiRequest({ t: 'send', provider: 'chatgpt', text: 'finish without done' });
+  const run = res.run;
+  assert.ok(await waitFor(() => sentToTabs.some(
+    (s) => s.message.action === 'SEND_MESSAGE' && s.message.workflowId === run.id,
+  )));
+
+  await sleep(1500); // let the live poll capture its baseline
+  domState = { busy: false, text: 'Typed and finished', inputText: '', loggedOut: false, hasComposer: true };
+
+  // No RESPONSE_DONE is ever sent — the DOM watcher must settle on its own
+  // once the text stops changing while the provider is idle.
+  assert.ok(await waitFor(() => {
+    const a = stored.get('activeRun');
+    return a && a.id === run.id && a.status === 'done';
+  }, 12000), 'run should finish via live-stream completion detection');
+  assert.equal(stored.get('activeRun').steps[0].output, 'Typed and finished');
+});
+
+test('background: stopping a run keeps the partial response', { timeout: 15000 }, async () => {
+  await import('../background.js');
+  domState = { busy: true, text: 'Half of the answer', inputText: '', loggedOut: false, hasComposer: true };
+
+  const res = await uiRequest({ t: 'send', provider: 'chatgpt', text: 'partial answer please' });
+  const run = res.run;
+  assert.ok(await waitFor(() => sentToTabs.some(
+    (s) => s.message.action === 'SEND_MESSAGE' && s.message.workflowId === run.id,
+  )));
+  await sleep(100); // ack marks the waiter delivered
+
+  const stopRes = await uiRequest({ t: 'stop' });
+  assert.equal(stopRes.stopped, true);
+  assert.ok(await waitFor(() => {
+    const a = stored.get('activeRun');
+    return a && a.status === 'cancelled';
+  }, 5000), 'run should be cancelled');
+
+  const cancelled = stored.get('activeRun');
+  assert.equal(cancelled.steps[0].status, 'cancelled');
+  assert.equal(cancelled.steps[0].output, 'Half of the answer',
+    'the partial response must survive the stop');
+
+  // …and it lands in history instead of vanishing.
+  assert.ok(await waitFor(() => {
+    const convos = stored.get('convos') ?? [];
+    return convos.some((c) => (c.messages ?? []).some((m) => m.text === 'Half of the answer'));
+  }, 5000), 'partial response must be persisted to history');
+
+  // The stop must reach the content script UNSCOPED (ids make it a no-op).
+  assert.ok(await waitFor(() => sentToTabs.some(
+    (s) => s.message.action === 'STOP_GENERATION'
+      && !s.message.workflowId && !s.message.requestId,
+  ), 5000), 'STOP_GENERATION should be sent without scope ids');
+});
+
+test('background: a stuck composer (response_in_progress) is stopped and re-delivered', { timeout: 15000 }, async () => {
+  await import('../background.js');
+  domState = { busy: false, text: '', inputText: '', loggedOut: false, hasComposer: true };
+  sendAckQueue.push({
+    ok: false,
+    error: 'i18n:{"key":"error.response_in_progress","params":{"provider":"chatgpt"}}',
+  });
+
+  const res = await uiRequest({ t: 'send', provider: 'chatgpt', text: 'unstick the composer' });
+  const run = res.run;
+
+  assert.ok(await waitFor(() => sentToTabs.some(
+    (s) => s.message.action === 'STOP_GENERATION',
+  ), 5000), 'the stuck generation should be stopped');
+  assert.ok(await waitFor(() => sentToTabs.filter(
+    (s) => s.message.action === 'SEND_MESSAGE' && s.message.workflowId === run.id,
+  ).length >= 2, 8000), 'prompt should be re-delivered after the stop');
+
+  const sends = sentToTabs.filter(
+    (s) => s.message.action === 'SEND_MESSAGE' && s.message.workflowId === run.id,
+  );
+  contentEvent({
+    action: 'RESPONSE_DONE',
+    provider: 'chatgpt',
+    requestId: sends[sends.length - 1].message.requestId,
+    workflowId: run.id,
+    payload: 'Unstuck and answered',
+  });
+  assert.ok(await waitFor(() => {
+    const a = stored.get('activeRun');
+    return a && a.id === run.id && a.status === 'done';
+  }, 5000), 'run should finish after the unstick');
+  assert.equal(stored.get('activeRun').steps[0].output, 'Unstuck and answered');
+});
+
+test('regression: a retry attaches to a prompt already on the page instead of re-sending', { timeout: 25000 }, async () => {
+  await import('../background.js');
+  const stuck = () => ({
+    ok: false,
+    error: 'i18n:{"key":"error.response_in_progress","params":{"provider":"chatgpt"}}',
+  });
+  // Attempt 1: first delivery AND the unstick re-delivery are both rejected.
+  sendAckQueue.push(stuck(), stuck());
+  domState = {
+    busy: false, text: '', inputText: '', lastUserMessage: 'already on the page',
+    loggedOut: false, hasComposer: true,
+  };
+
+  const res = await uiRequest({ t: 'send', provider: 'chatgpt', text: 'already on the page' });
+  const run = res.run;
+
+  assert.ok(await waitFor(() => sentToTabs.filter(
+    (s) => s.message.action === 'SEND_MESSAGE' && s.message.workflowId === run.id,
+  ).length >= 2, 8000), 'attempt 1 should deliver twice (initial + unstick)');
+
+  await sleep(3500); // attempt 1 fails → retry delay → attempt 2 attaches
+  const sendsAfterRetry = sentToTabs.filter(
+    (s) => s.message.action === 'SEND_MESSAGE' && s.message.workflowId === run.id,
+  ).length;
+  assert.equal(sendsAfterRetry, 2, 'attempt 2 must attach to the on-page prompt, not re-send it');
+
+  // The answer appears on the page → the live stream picks it up and
+  // finishes the step without any content-script event.
+  domState = {
+    busy: false, text: 'Attached answer', inputText: '', lastUserMessage: 'already on the page',
+    loggedOut: false, hasComposer: true,
+  };
+  assert.ok(await waitFor(() => {
+    const a = stored.get('activeRun');
+    return a && a.id === run.id && a.status === 'done';
+  }, 15000), 'the attached run should finish');
+  assert.equal(stored.get('activeRun').steps[0].output, 'Attached answer');
 });

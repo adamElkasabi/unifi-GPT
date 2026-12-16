@@ -81,9 +81,18 @@ tests/                   Node test suite incl. a mocked end-to-end run
   page never confirms it, the worker checks the composer — a stuck draft
   triggers an automatic re-send, while a submitted prompt is watched on the
   page until the answer settles.
-- **Live streaming:** while a step waits for the answer, the worker mirrors
-  the provider's response area into the run panel every second — answers
-  appear as they type instead of all at once when the provider finishes.
+- **Live streaming with finish detection:** while a step waits for the
+  answer, the worker mirrors the provider's response area into the run
+  panel every second — answers appear as they type, and a response area
+  that stops changing while the provider is idle completes the step even
+  if the content script's own completion event never arrives.
+- **Stops keep the partial answer:** cancelling a run preserves whatever
+  the provider has rendered so far (in the run panel *and* history) and
+  sends a real stop to the page; a composer stuck on
+  "response in progress" is cleared automatically before the next send.
+- **Retries attach, never duplicate:** if a retry finds its prompt
+  already sitting on the page, it waits for that answer instead of
+  sending the prompt a second time.
 - **Sends never steal focus:** prompts are dispatched to provider tabs in
   the background, newly opened provider tabs do not activate, and they are
   collected into a single collapsed **Unifi GPT** tab group so the tab

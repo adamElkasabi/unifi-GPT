@@ -423,7 +423,7 @@ function settleWaiter(requestId, error, payload) {
   else waiter.resolve(payload);
 }
 
-async function sendAndWait(providerId, text, { runId, stepId, serial = false, timeoutMs = RESPONSE_TIMEOUT_MS }) {
+async function sendAndWait(providerId, text, { runId, stepId, serial = false, timeoutMs = RESPONSE_TIMEOUT_MS, attempt = 1 }) {
   // Resolve the tab FIRST. Registering the waiter before our own tab creation
   // used to let the creation's "loading" event kill the waiter immediately
   // ("X tab reloaded") before the prompt was ever delivered.
@@ -447,14 +447,47 @@ async function sendAndWait(providerId, text, { runId, stepId, serial = false, ti
   // Note: sends never steal focus — the prompt is dispatched to the
   // provider tab in the background so the user stays where they are.
 
+  // A RETRY whose prompt already reached the page (the first attempt's ack
+  // was lost, or its rejection raced the actual send) must ATTACH to the
+  // in-flight turn instead of sending the prompt a second time — that is
+  // how providers ended up answering the same prompt twice.
+  if (attempt > 1) {
+    const selectors = PROVIDER_BY_ID[providerId]?.selectors;
+    const promptCore = text.trim().slice(0, 80);
+    if (selectors && promptCore) {
+      try {
+        const snap = await readProviderDom(tabId, selectors);
+        if (snap && (snap.lastUserMessage ?? '').includes(promptCore)) {
+          startLiveStream(waiter, tabId);
+          return pending;
+        }
+      } catch { /* fall through to a normal delivery */ }
+    }
+  }
+
+  const sendPayload = {
+    action: 'SEND_MESSAGE',
+    provider: providerId,
+    requestId,
+    workflowId: runId,
+    payload: { text },
+  };
+
   try {
-    const result = await deliverToTab(providerId, tabId, {
-      action: 'SEND_MESSAGE',
-      provider: providerId,
-      requestId,
-      workflowId: runId,
-      payload: { text },
-    });
+    let result = await deliverToTab(providerId, tabId, sendPayload);
+    // A previous generation still holds the composer (raw i18n
+    // error.response_in_progress — typically after a stop that did not
+    // reach the content script). Stop it — an unscoped STOP_GENERATION
+    // always matches — and deliver once more instead of failing with a
+    // raw error string.
+    if (result && typeof result === 'object' && result.ok === false
+        && String(result.error ?? '').includes('response_in_progress')) {
+      try {
+        await deliverToTab(providerId, tabId, { action: 'STOP_GENERATION', provider: providerId });
+      } catch { /* best effort */ }
+      await delay(1500);
+      result = await deliverToTab(providerId, tabId, sendPayload);
+    }
     if (result && typeof result === 'object' && result.ok === true) {
       const w = waiters.get(requestId);
       if (w) {
@@ -462,9 +495,10 @@ async function sendAndWait(providerId, text, { runId, stepId, serial = false, ti
         startLiveStream(w, tabId);
       }
     } else if (result && typeof result === 'object' && result.ok === false) {
-      settleWaiter(requestId, Object.assign(new Error(result.error || `Delivery rejected by ${nameOf(providerId)}`), {
-        delivered: false, provider: providerId,
-      }));
+      settleWaiter(requestId, Object.assign(
+        new Error(decodeProviderError(result.error || `Delivery rejected by ${nameOf(providerId)}`, nameOf)),
+        { delivered: false, provider: providerId },
+      ));
     } else {
       settleWaiter(requestId, Object.assign(new Error(`No acknowledgement from ${nameOf(providerId)}`), {
         delivered: false, provider: providerId,
@@ -480,7 +514,11 @@ async function stopProvider(providerId, runId) {
   const current = connections[providerId];
   if (!current?.tabId) return;
   try {
-    await deliverToTab(providerId, current.tabId, { action: 'STOP_GENERATION', provider: providerId, workflowId: runId });
+    // UNSCOPED on purpose: the content script only stops when no requestId /
+    // workflowId is given (scoped stops must match the active request id
+    // exactly, which our run-scoped id never did — the composer stayed
+    // stuck and every following send failed with error.response_in_progress).
+    await deliverToTab(providerId, current.tabId, { action: 'STOP_GENERATION', provider: providerId });
   } catch { /* best effort */ }
 }
 
@@ -496,6 +534,7 @@ const RECOVERY_STABLE_MS = 3000;
 const RECOVERY_LOST_PROMPT_MS = 20_000;
 const RECOVERY_GIVEUP_MS = 120_000;
 const LIVE_STREAM_MS = 1000;
+const LIVE_DONE_MS = 6000;
 
 /** Read busy/response/composer state from a provider page (no content script
  *  needed — a plain injected function with per-provider selectors). */
@@ -675,7 +714,10 @@ function startLiveStream(waiter, tabId) {
   if (!selectors) return;
   if (waiter.poll) clearInterval(waiter.poll);
   let baseline = null;
+  let lastText = null;
   let lastSent = null;
+  let lastChange = Date.now();
+  let sawChange = false;
   let inFlight = false;
   const poll = setInterval(async () => {
     if (inFlight) return;
@@ -688,15 +730,31 @@ function startLiveStream(waiter, tabId) {
       const text = (snap.text ?? '').trim();
       if (baseline === null) {
         baseline = text;
+        lastText = text;
         lastSent = text;
+        lastChange = Date.now();
         return;
       }
+      if (text !== lastText) {
+        lastText = text;
+        lastChange = Date.now();
+      }
+      if (text && text !== baseline) sawChange = true;
       if (text && text !== lastSent) {
         lastSent = text;
         broadcast({
           t: 'chunk', runId: waiter.runId, requestId,
           provider: providerId, stepId: waiter.stepId, text,
         });
+      }
+      // Finish detection: the answer stopped changing while the provider is
+      // idle → treat it as complete even when the content script never
+      // reports RESPONSE_DONE (its tracking can die after hard navigations
+      // or an unconfirmed send).
+      if (sawChange && lastText && !snap.busy
+          && Date.now() - lastChange >= LIVE_DONE_MS) {
+        clearInterval(poll);
+        settleWaiter(requestId, null, lastText);
       }
     } catch { /* tab busy or navigating — retry next tick */ }
     finally { inFlight = false; }
@@ -1037,7 +1095,7 @@ async function executeStep(run, step) {
       const ctx = buildCtx(run, step, findStepDef(run, step.id));
       const text = renderTemplate(template, ctx);
       const response = await sendAndWait(step.provider, text, {
-        runId: run.id, stepId: step.id, serial: !run.parallel, timeoutMs: RESPONSE_TIMEOUT_MS,
+        runId: run.id, stepId: step.id, serial: !run.parallel, timeoutMs: RESPONSE_TIMEOUT_MS, attempt,
       });
       if (isErrorPayload(response)) throw Object.assign(new Error(decodeProviderError(response, nameOf)), { delivered: true });
       step.output = String(response);
@@ -1066,13 +1124,18 @@ async function executeStep(run, step) {
     }
   }
   step.status = run.status === 'cancelled' ? 'cancelled' : 'failed';
-  step.error = errText(lastError);
+  step.error = run.status === 'cancelled' ? undefined : errText(lastError);
   step.finishedAt = Date.now();
   await persistRun(run);
-  if (run.convoId && step.status === 'failed') {
+  // Keep partial answers: a stopped step with rendered output still goes
+  // into history (a cancel used to discard the response entirely).
+  if (run.convoId && (step.status === 'failed' || (step.status === 'cancelled' && step.output))) {
     await updateConvo(run.convoId, (c) => {
       c.messages.push({
-        role: 'error', provider: step.provider, label: step.label, text: step.error, ts: Date.now(),
+        role: step.status === 'failed' ? 'error' : 'assistant',
+        provider: step.provider, label: step.label,
+        text: step.status === 'failed' ? step.error : step.output,
+        ts: Date.now(),
       });
     });
   }
@@ -1115,9 +1178,22 @@ async function stopRun() {
   const run = activeRun;
   if (!run || run.status !== 'running') return false;
   run.status = 'cancelled';
-  // Fail pending waiters first so executeStep unwinds quickly.
+  // Fail pending waiters first so executeStep unwinds quickly — but keep
+  // whatever the provider has already rendered: a stop used to throw the
+  // partial answer away with the waiter.
   for (const [requestId, waiter] of [...waiters]) {
     if (waiter.runId === run.id) {
+      if (waiter.delivered && waiter.stepId) {
+        const step = run.steps.find((s) => s.id === waiter.stepId);
+        if (step && !step.output) {
+          try {
+            const selectors = PROVIDER_BY_ID[waiter.providerId]?.selectors;
+            const snap = selectors ? await readProviderDom(waiter.tabId, selectors) : null;
+            const partial = String(snap?.text ?? '').trim();
+            if (partial) step.output = partial;
+          } catch { /* best effort */ }
+        }
+      }
       settleWaiter(requestId, Object.assign(new Error('Cancelled'), { cancelled: true }));
       void stopProvider(waiter.providerId, run.id);
     }
